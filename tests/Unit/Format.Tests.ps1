@@ -1,0 +1,45 @@
+﻿Set-StrictMode -Version 2.0
+Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestHelpers.psm1'); Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestFramework.psm1')
+$dir = New-TestDirectory; $n = "`n"; $script:no = 0
+function Get-Format { param([string]$Text, [string]$Delimiter, [string]$HasHeader) $script:no++; $p = Write-TestFile (Join-Path $dir "f$($script:no).csv") $Text; return [Cwl.CsvFormatDetector]::Detect($p, (New-Object Text.UTF8Encoding $false), $Delimiter, $HasHeader, $null, 200) }
+
+Describe 'CSV 形式の自動判定' {
+    It 'A: Logs Insights の基本形' { $f = Get-Format "@timestamp,@message${n}2026-12-26 01:00:00.123,""INFO Application started""${n}2026-12-26 01:00:01.456,""ERROR Connection failed"""; Assert-Equal 'A' $f.Pattern; Assert-Equal '高' $f.Confidence }
+    It 'B: ログストリームを含む形式' { $f = Get-Format "@timestamp,@message,@logStream,@log${n}2026-12-26 01:00:00.123,""INFO x"",""ecs/front/task001"",""123456789012:/ecs/intra-api"""; Assert-Equal 'B' $f.Pattern; Assert-Equal 2 $f.RoleIndex('logStream'); Assert-Equal 3 $f.RoleIndex('logGroup') }
+    It 'C: ログイベント情報を含む形式' { $f = Get-Format "timestamp,message,logStreamName,ingestionTime,eventId${n}1798246800123,""ERROR Connection failed"",""ecs/front/task001"",1798246801123,""event001"""; Assert-Equal 'C' $f.Pattern; Assert-Equal 3 $f.RoleIndex('ingestionTime'); Assert-Equal 4 $f.RoleIndex('eventId'); Assert-Match 'Epoch' $f.TimestampKind }
+    It 'C: コンソールのログイベント画面 (timestamp,message)' { Assert-Equal 'C' (Get-Format "timestamp,message${n}1703491714308,""a, b""${n}1703491714309,c").Pattern }
+    It 'D: JSON 構造化ログ' { $f = Get-Format "@timestamp,@message${n}2026-12-26 01:00:00.123,""{""""level"""":""""ERROR"""",""""message"""":""""x"""",""""duration"""":10047}"""; Assert-Equal 'D' $f.Pattern; Assert-Equal 'A' $f.BasePattern; Assert-True $f.IsJson }
+    It 'E: カスタムクエリ結果 (任意の列名)' { $f = Get-Format "@timestamp,level,requestId,traceId,duration,errorMessage${n}2026-12-26 01:00:00.123,ERROR,REQ001,TRACE001,10047,""Read timed out"""; Assert-Equal 'E' $f.Pattern; Assert-Equal 5 $f.RoleIndex('message'); Assert-Equal 1 $f.RoleIndex('level'); Assert-Equal 2 $f.RoleIndex('requestId') }
+    It 'E: @maxMemoryUsed などの生成フィールドを集計結果と誤認しない' { $f = Get-Format "@timestamp,@message,@logStream,@log,@maxMemoryUsed,@duration${n}2026-12-26 01:00:00.123,m,s,1:/g,100,20"; Assert-Equal 'E' $f.Pattern; Assert-True (-not $f.IsAggregated) }
+    It 'F: bin() を含む集計結果' { $f = Get-Format "bin(5m),errorCount,avgDuration,maxDuration${n}2026-12-26 01:00:00,15,150.5,10047${n}2026-12-26 01:05:00,21,210.8,12000"; Assert-Equal 'F' $f.Pattern; Assert-Equal @('timebin', 'count', 'avg', 'max') @($f.Columns | ForEach-Object { $_.AggKind }) }
+    It 'F: 関数名のままの列 (pct の引数にカンマを含む)' { $f = Get-Format "bin(1m),avg(@duration),max(@duration),min(@duration),""pct(@duration, 99)"",count(@duration)${n}2026-12-26 01:00:00.000,1,2,3,4,5"; Assert-Equal @('timebin', 'avg', 'max', 'min', 'pct', 'count') @($f.Columns | ForEach-Object { $_.AggKind }) }
+    It 'F: 時刻の列がない別名だけの集計結果 (要確認)' { $f = Get-Format "invocations,total_ms,p50_ms,p95_ms${n}100,5000,40,90"; Assert-Equal 'F' $f.Pattern; Assert-True $f.NeedsReview }
+    It 'G: 複数行ログ' { $f = Get-Format "@timestamp,@message${n}2026-12-26 01:00:00.123,""ERROR x${n}java.net.SocketTimeoutException: Read timed out${n}    at a.b.C.d(C.java:1)"""; Assert-True $f.IsMultiLine; Assert-Match 'G: 複数行' $f.Summary }
+    It 'H: 未知の形式は確認を求め、内容から列を推定する' { $f = Get-Format "col1,col2,col3${n}7,2026/12/26 10:00:00,これは十分に長いメッセージの例です。接続に失敗しました${n}8,2026/12/26 10:00:01,これは十分に長いメッセージの例です。再試行しました"; Assert-Equal 'H' $f.Pattern; Assert-True $f.NeedsReview; Assert-Equal 1 $f.RoleIndex('timestamp'); Assert-Equal 2 $f.RoleIndex('message') }
+    It 'ヘッダーがない CSV を検出する' { $f = Get-Format "1703491714308,first message text here${n}1703491714309,second message text here"; Assert-True (-not $f.HasHeader); Assert-Equal '列1' $f.Columns[0].Name; Assert-Equal 0 $f.RoleIndex('timestamp') }
+    It 'タブ・セミコロン・パイプ区切りを推定する' { foreach ($d in "`t", ';', '|') { $f = Get-Format "timestamp${d}message${n}1703491714308${d}a, b, c${n}1703491714309${d}d, e, f"; Assert-Equal ([string][char]$d) ([string]$f.Delimiter); Assert-Equal 2 $f.Columns.Length } }
+    It '日本語の列名を認識する' { $f = Get-Format "日時,レベル,メッセージ${n}2026/12/26 10:00:00,ERROR,失敗"; Assert-Equal 0 $f.RoleIndex('timestamp'); Assert-Equal 1 $f.RoleIndex('level'); Assert-Equal 2 $f.RoleIndex('message') }
+}
+
+Describe '列の割り当ての変更' {
+    $p = Write-TestFile (Join-Path $dir 'custom.csv') "when,sev,what,took_ms,extra${n}2026-12-26 10:00:00,ERROR,something failed,120,x1${n}2026-12-26 10:00:01,INFO,done,80,x2"
+    It '利用者の指定で日時・レベル・メッセージ・分析対象列を割り当てられる' {
+        $s = Invoke-TestAnalysis $p @{ input = @{ timeZone = 'JST'; mapping = @{ timestamp = 'when'; level = 'sev'; message = 'what' }; metricColumns = @{ took_ms = 'ms' } } }
+        try { $r = (Get-TestRecords $s)[0]; Assert-Equal 'something failed' $r.Message; Assert-Equal 'ERROR' "$($r.Level)"; Assert-Equal (Get-Ticks '2026-12-26T10:00:00+09:00') $r.Index.UtcTicks; $m = @($s.Analysis.Metrics | Where-Object { $_.Rule.Name -eq 'took_ms' }); Assert-Equal 1 $m.Count; Assert-Close 100 $m[0].All.Mean } finally { Close-CwlSession $s }
+    }
+    It '存在しない列名・項目名はエラーにする' { Assert-Throws { Invoke-TestAnalysis $p @{ input = @{ mapping = @{ timestamp = 'nothing' } } } } '見つかりません'; Assert-Throws { Invoke-TestAnalysis $p @{ input = @{ mapping = @{ tstamp = 'when' } } } } '使用できません' }
+    It '列名の別名を設定で追加できる' { $s = Invoke-TestAnalysis $p @{ input = @{ columnAliases = @{ timestamp = @('when'); message = @('what') } } }; try { Assert-Equal 'done' (Get-TestRecords $s)[1].Message } finally { Close-CwlSession $s } }
+    It 'メッセージ列がない場合は「列名=値」を連結する' { $q = Write-TestFile (Join-Path $dir 'nomsg.csv') "@timestamp,requestId,status${n}2026-12-26 10:00:00.000,R1,200"; $s = Invoke-TestAnalysis $q; try { Assert-Equal 'requestId=R1 status=200' (Get-TestRecords $s)[0].Message } finally { Close-CwlSession $s } }
+}
+
+Describe '集計結果の再集計の制限' {
+    It '合計できる値だけを合計し、平均・パーセンタイルは算出不可とする' {
+        $p = Write-TestFile (Join-Path $dir 'agg.csv') "bin(5m),errorCount,avgDuration,maxDuration,p95${n}2026-12-26 01:00:00,15,150.5,10047,900${n}2026-12-26 01:05:00,21,210.8,12000,950"
+        $s = Invoke-TestAnalysis $p
+        try {
+            Assert-Equal 0 $s.Load.ValidRecords 'ログ件数に数えないこと'; Assert-Equal 2 $s.Load.AggregateRows; Assert-Equal 0 $s.Analysis.Total; $c = $s.Load.Store.Files[0].Aggregate.Summary
+            Assert-Close 36 $c[0].Total; Assert-Equal $null $c[1].Total; Assert-Close 12000 $c[2].Total; Assert-Equal $null $c[3].Total; Assert-Equal '算出不可' $c[1].TotalLabel; Assert-Equal ([TimeSpan]::FromMinutes(5).Ticks) $s.Load.Store.Files[0].Aggregate.BinTicks; Assert-Equal 0 $s.Analysis.Metrics.Count
+        } finally { Close-CwlSession $s }
+    }
+}
+Complete-Tests

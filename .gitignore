@@ -1,0 +1,14 @@
+# 入力ログと出力には機密情報が含まれることがあるため、フォルダーだけを管理する。
+/input/*
+/output/*
+/logs/*
+/temp/*
+!/input/.gitkeep
+!/output/.gitkeep
+!/logs/.gitkeep
+# Excel の一時ファイル
+~$*
+~cwl_*.xlsx
+# 測定・テストの作業ファイル
+TestResults*.json
+perf-result*.json

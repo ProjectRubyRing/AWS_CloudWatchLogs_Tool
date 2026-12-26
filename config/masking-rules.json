@@ -1,0 +1,20 @@
+{
+  "description": "提出資料用のマスキング規則。pattern に名前付きグループ (?<v>...) があればその部分だけを、なければ一致箇所全体を伏せます。上から順に適用します。完全な匿名化を保証するものではありません。提出前に必ず内容を確認してください。",
+  "rules": [
+    { "id": "authorization", "name": "Authorization ヘッダー", "label": "AUTH", "enabled": true, "pattern": "(?i)\\b(?:Proxy-)?Authorization[\"'\\]]?\\s*[:=]\\s*[\"']?(?<v>\\[[^\\]\\r\\n]*\\]|[^\"'\\r\\n}]+)" },
+    { "id": "cookie", "name": "Cookie", "label": "COOKIE", "enabled": true, "pattern": "(?i)\\b(?:Set-)?Cookie[\"'\\]]?\\s*[:=]\\s*[\"']?(?<v>\\[[^\\]\\r\\n]*\\]|[^\"'\\r\\n}]+)" },
+    { "id": "bearer", "name": "Bearer トークン", "label": "TOKEN", "enabled": true, "pattern": "(?i)\\bBearer\\s+(?<v>[A-Za-z0-9\\-._~+/]{4,}=*)" },
+    { "id": "jwt", "name": "JWT", "label": "TOKEN", "enabled": true, "pattern": "\\beyJ[A-Za-z0-9_\\-]{5,}\\.[A-Za-z0-9_\\-]{5,}(?:\\.[A-Za-z0-9_\\-]*)?" },
+    { "id": "session", "name": "セッション ID", "label": "SESSION", "enabled": true, "pattern": "(?i)\\b(?:j?session[ _-]?id|phpsessid)[\"'\\]]?\\s*[:=]\\s*[\"'\\[]?(?<v>[A-Za-z0-9][\\w\\-+/.=!]{3,})" },
+    { "id": "awsAccessKey", "name": "AWS アクセスキー ID", "label": "AWS-KEY", "enabled": true, "pattern": "\\b(?:AKIA|ASIA|AROA|AIDA|AGPA|ANPA|ANVA|ABIA|ACCA)[A-Z0-9]{16}\\b" },
+    { "id": "awsSecret", "name": "AWS シークレット・セッショントークン", "label": "AWS-SECRET", "enabled": true, "pattern": "(?i)\\b(?:aws[_-]?)?(?:secret[_-]?access[_-]?key|session[_-]?token|security[_-]?token)[\"']?\\s*[:=]\\s*[\"']?(?<v>[A-Za-z0-9/+=]{16,})" },
+    { "id": "password", "name": "パスワード・秘密情報", "label": "SECRET", "enabled": true, "pattern": "(?i)(?:\\b(?:[\\w.-]*password|passwd|pwd|passphrase|[\\w-]*secret|api[_-]?key|[\\w-]*token|x-amz-(?:signature|credential))|パスワード|暗証番号)[\"'\\]]?\\s*[:=：]\\s*(?:\"(?<v>[^\"\\r\\n]+)\"|'(?<v>[^'\\r\\n]+)'|(?<v>[^\\s,;&\"'}\\]]+))" },
+    { "id": "xmlSecret", "name": "XML 要素内の秘密情報", "label": "SECRET", "enabled": true, "pattern": "(?i)<(?:[\\w.-]+:)?[\\w.-]*(?:password|passwd|passphrase|secret|token|session-?id|authorization|cookie)[\\w.-]*(?:\\s[^<>]*)?>(?<v>[^<]+)</" },
+    { "id": "urlUserInfo", "name": "URL 内の認証情報", "label": "SECRET", "enabled": true, "pattern": "(?<=://)[^/\\s:@]+:(?<v>[^@\\s/]+)(?=@)" },
+    { "id": "email", "name": "メールアドレス", "label": "EMAIL", "enabled": true, "pattern": "[A-Za-z0-9._%+\\-]+@[A-Za-z0-9\\-]+(?:\\.[A-Za-z0-9\\-]+)*\\.[A-Za-z]{2,}" },
+    { "id": "ipHost", "name": "IP アドレスを含むホスト名", "label": "IP", "enabled": true, "pattern": "\\bip-(?<v>\\d{1,3}(?:-\\d{1,3}){3})\\b" },
+    { "id": "ipv4", "name": "IPv4 アドレス", "label": "IP", "enabled": true, "pattern": "(?<![\\d.])(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?!\\d|\\.\\d)" },
+    { "id": "ipv6", "name": "IPv6 アドレス", "label": "IP", "enabled": true, "pattern": "(?<![0-9A-Fa-f:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,6}(?::[0-9A-Fa-f]{1,4}){1,6}|(?:[0-9A-Fa-f]{1,4}:){2,7}:|::1)(?![0-9A-Fa-f:.])" },
+    { "id": "awsAccountId", "name": "AWS アカウント ID (12 桁の数字)", "label": "ACCOUNT", "enabled": false, "pattern": "(?<![\\w.])\\d{12}(?![\\w.])" }
+  ]
+}

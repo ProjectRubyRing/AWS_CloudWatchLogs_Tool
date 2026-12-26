@@ -1,0 +1,23 @@
+{
+  "description": "利用者定義のログレベル判定規則。組み込みの書式より先に、上から順に評価します。pattern に名前付きグループ (?<level>...) があればその値を、なければ level の値を使います。level には TRACE / DEBUG / INFO / NOTICE / WARN / WARNING / ERROR / FATAL / CRITICAL / UNKNOWN を指定できます。",
+  "rules": [
+    {
+      "id": "example-prefix",
+      "name": "例: E/W/I の 1 文字レベル",
+      "pattern": "^E/[\\w.]+:",
+      "ignoreCase": false,
+      "level": "ERROR",
+      "confidence": "中",
+      "enabled": false
+    },
+    {
+      "id": "lambda-platform",
+      "name": "例: Lambda の START / END / REPORT 行を INFO とみなす",
+      "pattern": "^(?:START|END|REPORT) RequestId: ",
+      "ignoreCase": false,
+      "level": "INFO",
+      "confidence": "中",
+      "enabled": false
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "font": "Meiryo UI",
+  "colors": {
+    "title": "#222222",
+    "header": "#333333",
+    "headerText": "#FFFFFF",
+    "subHeader": "#E5E5E5",
+    "background": "#FFFFFF",
+    "stripe": "#F5F5F5",
+    "border": "#D0D0D0",
+    "strong": "#111111",
+    "text": "#222222",
+    "muted": "#666666",
+    "chart": ["#222222", "#7A7A7A", "#B5B5B5", "#4D4D4D", "#D0D0D0"]
+  },
+  "sizes": { "title": 16, "section": 11, "body": 9, "note": 8, "kpiValue": 16, "chartTitle": 11, "chartText": 9 },
+  "row": { "body": 16.5, "maxLines": 5, "detailLimit": 20000 },
+  "page": { "paper": "A4", "footer": "&P / &N ページ" }
+}

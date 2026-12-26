@@ -1,0 +1,136 @@
+{
+  "report": {
+    "title": "CloudWatch Logs 分析報告",
+    "author": "",
+    "organization": "",
+    "classification": ""
+  },
+  "input": {
+    "paths": [],
+    "recurse": false,
+    "patterns": ["*.csv", "*.tsv"],
+    "encoding": "auto",
+    "delimiter": "auto",
+    "hasHeader": "auto",
+    "kind": "auto",
+    "timeZone": "",
+    "timestampFormat": "",
+    "epochUnit": "auto",
+    "fieldCountPolicy": "error",
+    "maxRecordChars": 4194304,
+    "labelBy": "file",
+    "columnAliases": {},
+    "mapping": {},
+    "metricColumns": {},
+    "files": []
+  },
+  "display": {
+    "timeZone": "Tokyo Standard Time"
+  },
+  "search": {
+    "expression": "",
+    "pattern": "",
+    "regex": false,
+    "caseSensitive": false,
+    "multiline": false,
+    "singleline": false,
+    "field": "*",
+    "conditions": [],
+    "withinGroup": "or",
+    "betweenGroups": "and",
+    "regexTimeoutMs": 1000,
+    "maxRegexTimeouts": 20
+  },
+  "time": {
+    "start": "",
+    "end": "",
+    "endInclusive": true,
+    "timeOfDayStart": "",
+    "timeOfDayEnd": "",
+    "includeUnknown": false
+  },
+  "exclude": {
+    "enabled": true,
+    "levels": [],
+    "streams": [],
+    "rules": []
+  },
+  "dedup": "none",
+  "analysis": {
+    "target": "population",
+    "intervalSeconds": 0,
+    "maxBuckets": 50000,
+    "topErrors": 50,
+    "topExceptions": 100,
+    "percentileMethod": "inclusive",
+    "continuationGapSeconds": 2,
+    "slowRecords": 20
+  },
+  "anomaly": {
+    "movingWindow": 5,
+    "movingRatio": 3,
+    "zScore": 3,
+    "iqrFactor": 1.5,
+    "minCount": 10,
+    "minBuckets": 10,
+    "errorCountThreshold": 0,
+    "errorRateThreshold": 0,
+    "concentrationShare": 0.5,
+    "gapMinSeconds": 60,
+    "gapFactor": 5,
+    "maxGaps": 100
+  },
+  "correlation": {
+    "groups": 10,
+    "recordsPerGroup": 200,
+    "ids": [],
+    "times": [],
+    "windowSeconds": 60
+  },
+  "metricThresholds": {},
+  "masking": {
+    "enabled": false,
+    "numbered": false,
+    "customPatterns": []
+  },
+  "excel": {
+    "enabled": true,
+    "fileName": "",
+    "overwrite": false,
+    "sheets": {
+      "cover": "show",
+      "summary": "show",
+      "conditions": "show",
+      "matched": "show",
+      "all": "show",
+      "excluded": "show",
+      "timeseries": "show",
+      "levels": "show",
+      "errors": "show",
+      "streams": "show",
+      "tasks": "show",
+      "performance": "show",
+      "correlation": "show",
+      "anomaly": "show",
+      "files": "show",
+      "issues": "show",
+      "guide": "show"
+    },
+    "maxRowsPerSheet": 1000000,
+    "maxRowsPerWorkbook": 200000,
+    "overflow": "files",
+    "cellLimit": 32000,
+    "extraColumns": []
+  },
+  "csv": {
+    "displayed": false,
+    "excluded": false
+  },
+  "performance": {
+    "degreeOfParallelism": 0,
+    "tempDirectory": ""
+  },
+  "logging": {
+    "keepDays": 90
+  }
+}

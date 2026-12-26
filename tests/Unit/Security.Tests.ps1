@@ -1,0 +1,79 @@
+﻿Set-StrictMode -Version 2.0
+Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestHelpers.psm1'); Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestFramework.psm1')
+$dir = New-TestDirectory; $n = "`n"
+$root = Get-RepoRoot
+
+Describe 'マスキング' {
+    $m = New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true; customPatterns = @('社員番号\s*(?<v>\d+)', 'ABC-\d{4}') } })
+    # 値はすべて文書用に予約された範囲、または AWS の文書にある例。
+    $cases = @(@('from 192.0.2.10 to 198.51.100.7:8080', '192.0.2.10', '198.51.100.7'), @('client 2001:db8:85a3::8a2e:370:7334 ok', '2001:db8'), @('prefix 2001:db8:: end', '2001:db8'), @('host ip-10-0-1-25.ap-northeast-1.compute.internal', '10-0-1-25'), @('mail user.name+tag@example.co.jp sent', 'user.name'),
+        @('Authorization: Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'), @('{"authorization":"Bearer abc.def-123"}', 'abc.def-123'), @('Bearer eyJhbGciOi.eyJzdWIi.abc', 'eyJhbGciOi'), @('Cookie: JSESSIONID=ABCDEF012345; theme=x', 'ABCDEF012345'), @('sessionId=0a1b2c3d4e5f', '0a1b2c3d4e5f'), @('password=P@ss w0rd', 'P@ss'), @('{"password":"se cret"}', 'se cret'), @('パスワード: himitsu123', 'himitsu123'),
+        @('key AKIAIOSFODNN7EXAMPLE used', 'AKIAIOSFODNN7EXAMPLE'), @('aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', 'wJalrXUtnFEMI'), @('jdbc:mysql://app:hunter2@db.example.com/x', 'hunter2'), @('社員番号 12345 と ABC-9876', '12345', 'ABC-9876'),
+        @('{"authorization":["Basic dXNlcjpwYXNz"]}', 'dXNlcjpwYXNz'), @('headers={cookie=[SID=abc123xyz], host=[x]}', 'abc123xyz'), @('<ns:Password type="text">hunter2</ns:Password>', 'hunter2'), @('GET /cb?token=abcdef123&x=1', 'abcdef123'), @('[Session ID]="0a1b2c3d4e5f"', '0a1b2c3d4e5f'), @('X-Amz-Signature=0123456789abcdef', '0123456789abcdef'))
+    foreach ($c in $cases) { It "「$($c[0])」の機密部分を伏せる" { $r = $m.Mask($c[0]); foreach ($x in $c[1..9]) { if ($x) { Assert-True (-not $r.Contains($x)) "「$x」が残っています: $r" } } }.GetNewClosure() }
+    It '通常のログを伏せすぎない' { foreach ($t in '2026-12-26 10:00:00.123 INFO version 1.2.3 build 10.0.26100', 'duration=10047ms status=500 task=12', 'java.lang.IllegalStateException: UT005023', 'at io.undertow.Undertow$1.run(Undertow.java:123)', 'Password reset completed', '12:34:56 add::name', '4.8.1.0.2') { Assert-Equal $t $m.Mask($t) } }
+    It '番号付きの置き換えでは、同じ値に同じ番号を付ける' { $x = New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true; numbered = $true } }); Assert-Equal '[IP-1] [IP-2] [IP-1]' $x.Mask('192.0.2.1 192.0.2.2 192.0.2.1'); Assert-Equal '[IP-2]' $x.Mask('192.0.2.2') }
+    It '照合が終わらない規則では、原文を出さずに全体を伏せる' { $x = New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true; customPatterns = @('^(a+)+$') } }); $r = $x.Mask(('a' * 60) + '!'); Assert-Match '^\[MASKED' $r; Assert-Equal 1 $x.Timeouts }
+    It '誤った規則は、出力を始める前にエラーにする' { Assert-Throws { New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true; customPatterns = @('(') } }) } '正規表現が不正' }
+    It '項目名と値が別のセルに分かれていても、項目名から機密と判断して値の全体を伏せる' {
+        foreach ($k in 'sessionId', 'Session ID', 'JSESSIONID', 'password', 'userPassword', 'Authorization', 'Cookie', 'apiKey', 'access_token') { Assert-Match '^\[MASKED:[A-Z]+\]$' $m.MaskField($k, 'ab cd, "ef" 12') }
+        foreach ($k in 'message', 'traceId', 'requestId', 'duration', 'level', 'status', '') { Assert-Equal 'plain value 12' $m.MaskField($k, 'plain value 12') }
+        $x = New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true; numbered = $true } }); Assert-Equal 'JSESSIONID=[SESSION-1]' $x.Mask('JSESSIONID=ABCDEF012345'); Assert-Equal '[SESSION-1]' $x.MaskField('sessionId', 'ABCDEF012345') '本文と列で同じ番号になること'
+    }
+    It '検索条件に機密情報そのものを指定しても、条件の表記・識別子の列・独自の列・解析エラーに残さない' {
+        Import-Module (Join-Path $root 'src\ExcelExporter.psm1'); Import-Module (Join-Path $root 'src\EvidenceManager.psm1')
+        $sid = 'A1B2C3D4E5F6G7H8'; $p = Write-TestFile (Join-Path $dir 'sid.csv') "@timestamp,@message,password,note${n}2026-12-26 01:00:00.000,ERROR JSESSIONID=$sid timeout,p@ss word 1,ERROR memo${n}2026-12-26 01:00:01.000,ERROR other,p@ss word 1,x${n}broken,$sid,p@ss word 1,x,y"
+        $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true }; search = @{ expression = "$sid OR ERROR" }; correlation = @{ ids = @($sid) }; exclude = @{ rules = @(@{ field = 'password'; value = 'zzz' }) } }
+        try {
+            $cond = Get-CwlConditionText $s; Assert-Match '\[MASKED:SECRET\]' $cond.Search; Assert-Match 'ERROR' $cond.Search
+            $rows = New-Object Cwl.RowSource $s.Load, $s.Filter, (New-Object Cwl.DisplayClock $s.DisplayZone), (Get-CwlSessionMasker $s), 32000, 'x'
+            try { $idx = 0; while ($s.Rules.IdRules[$idx].Id -ne 'sessionId') { $idx++ }; $t = @($rows.Rows([int[]](0, 1), 0, 2, [string[]]('message', "id:$idx", 'col:password', 'col:note'), 1)) + @($rows.Issues($s.Load.Store.Issues, 0, 1, 1)) } finally { $rows.Dispose() }
+            $all = ($t -join '|') + $cond.Search + [Cwl.JsonTree]::Write((New-CwlManifest $s)); Assert-True (-not $all.Contains($sid)) $all; Assert-True (-not $all.Contains('p@ss')) $all; Assert-Match 'memo' $all
+        } finally { Close-CwlSession $s }
+    }
+    It '既定では無効' { Assert-Equal $null (New-CwlMasker (Get-CwlConfig)) }
+}
+
+Describe '数式・制御文字への対策' {
+    foreach ($t in '=1+1', '+1', '-1', '@SUM(A1)', "'x", "=cmd|' /C calc'!A0") { It "「$t」を文字列として扱う" { Assert-Equal "'$t" ([Cwl.CellText]::Guard($t)) }.GetNewClosure() }
+    It '通常の文字列は変更しない' { Assert-Equal 'a=b' ([Cwl.CellText]::Guard('a=b')); Assert-Equal '' ([Cwl.CellText]::Guard('')) }
+    It '制御文字を見える記号に置き換え、壊れた文字を補う' { Assert-Equal "a`nb`nc    d$([char]0x241B)[0m$([char]0x2400)" ([Cwl.CellText]::Normalize("a`r`nb`rc`td$([char]27)[0m$([char]0)")); Assert-Equal "$([char]0xFFFD)x" ([Cwl.CellText]::Normalize("$([char]0xD800)x")); Assert-Equal '😀' ([Cwl.CellText]::Normalize('😀')) }
+    It 'CSV 出力でも、数式として解釈される値を保護し、元に戻せる' {
+        Import-Module (Join-Path $root 'src\ExcelExporter.psm1')
+        $p = Write-TestFile (Join-Path $dir 'inj.csv') "@timestamp,@message${n}2026-12-26 01:00:00.000,""=HYPERLINK(""""http://example.com"""",""""x"""")""${n}2026-12-26 01:00:01.000,""a""""b,c${n}d"""
+        $s = Invoke-TestAnalysis $p; try { $f = Export-CwlCsv -Session $s -Rows $null -Key 'matched' -Seqs ([Cwl.FilterEngine]::View($s.Load, 'displayed')) -BasePath (Join-Path $dir 'out.xlsx') } finally { Close-CwlSession $s }
+        $rows = @(Import-Csv -LiteralPath $f -Encoding UTF8); Assert-Equal 2 $rows.Count; Assert-Equal "'=HYPERLINK(""http://example.com"",""x"")" $rows[0].'メッセージ'; Assert-Equal "a""b,c${n}d" $rows[1].'メッセージ'.Replace("`r`n", "`n")
+    }
+}
+
+Describe '危険な処理を含まないこと (ソースの検査)' {
+    $src = @(Get-ChildItem -LiteralPath (Join-Path $root 'src') -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1', '.cs' }) + @(Get-Item -LiteralPath (Join-Path $root 'Main.ps1'))
+    $text = @{}; foreach ($f in $src) { $text[$f.Name] = [IO.File]::ReadAllText($f.FullName) }
+    It 'Invoke-Expression・動的なスクリプト生成を使わない' { foreach ($k in $text.Keys) { Assert-True ($text[$k] -notmatch '(?im)^[^#\r\n]*\b(Invoke-Expression|iex|\[scriptblock\]::Create|NewScriptBlock|InvokeScript)\b') "$k" } }
+    It '通信を行う機能を使わない' { foreach ($k in $text.Keys) { Assert-True ($text[$k] -notmatch '(?i)Invoke-WebRequest|Invoke-RestMethod|Net\.WebClient|HttpClient|HttpWebRequest|TcpClient|Start-BitsTransfer|Net\.Sockets') "$k" } }
+    It '実行ポリシーの恒久的な変更・管理者権限の要求をしない' { $all = ($text.Values -join "`n") + ([IO.File]::ReadAllText((Join-Path $root 'Start.bat'))) + ([IO.File]::ReadAllText((Join-Path $root 'Start-CLI.bat'))); Assert-True ($all -notmatch '(?i)Set-ExecutionPolicy|-Verb\s+RunAs|ExecutionPolicy\s+(Bypass|Unrestricted)') }
+    It '[Math]::Max / Min の最初の引数に、型のない整数を書かない (PowerShell 5.1 は小数を丸め、長整数で桁あふれを起こす)' { foreach ($k in $text.Keys) { if ($k -notlike '*.cs') { Assert-True ($text[$k] -notmatch '\[Math\]::(Max|Min)\(\d') $k } }; Assert-Close 8.43 ([Math]::Min([double]250, [double]8.43)) }
+    It 'PowerShell のソースは BOM 付き UTF-8 (日本語の文字化け防止)、BAT は ASCII と CRLF' {
+        foreach ($f in @(Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' })) { $b = [IO.File]::ReadAllBytes($f.FullName); Assert-True ($b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) $f.Name }
+        foreach ($f in @(Get-ChildItem -LiteralPath $root -Filter '*.bat' -File)) { $t = [IO.File]::ReadAllBytes($f.FullName); Assert-Equal 0 @($t | Where-Object { $_ -gt 127 }).Count $f.Name; Assert-True (-not [regex]::IsMatch([Text.Encoding]::ASCII.GetString($t), '(?<!\r)\n')) "$($f.Name) に LF だけの行があります" }
+    }
+}
+
+Describe '設定' {
+    It 'すべての設定ファイルを JSON として読める' { foreach ($f in Get-ChildItem -LiteralPath (Join-Path $root 'config') -Filter '*.json') { [void](Read-CwlJson $f.FullName) } }
+    It '設定ファイル → 引数の順に上書きし、未知の項目を警告する' {
+        $p = Write-TestFile (Join-Path $dir 'c.json') '{ "search": { "pattern": "x" }, "tpyo": 1, "excel": { "sheets": { "cover": "omit" } } }'; $w = New-Object 'System.Collections.Generic.List[string]'
+        $c = Get-CwlConfig -Path $p -Override @{ search = @{ pattern = 'y' } } -Warnings $w; Assert-Equal 'y' $c.search.pattern; Assert-Equal 'omit' $c.excel.sheets.cover; Assert-Equal 'show' $c.excel.sheets.summary; Assert-Match 'tpyo' ($w -join ' ')
+    }
+    It '型や値の誤りを項目名とともに示す' { foreach ($o in @(@{ dedup = 'x' }, 'dedup'), @(@{ search = @{ regexTimeoutMs = 'a' } }, 'regexTimeoutMs'), @(@{ search = @{ regex = 'yes' } }, 'search.regex'), @(@{ excel = @{ cellLimit = 99999 } }, 'cellLimit'), @(@{ input = 1 }, 'input'), @(@{ analysis = @{ intervalSeconds = 0.5 } }, '1 秒単位')) { Assert-Throws { Get-CwlConfig -Override $o[0] } $o[1] } }
+    It '壊れた JSON は位置を示すエラーにする' { $p = Write-TestFile (Join-Path $dir 'bad.json') "{ ""a"": 1,`n ""b"": }"; Assert-Throws { Read-CwlJson $p } 'bad\.json.*(行|2)' }
+    It '書き出した設定を読み込むと同じ内容になる' { $c = Get-CwlConfig -Override @{ search = @{ conditions = @(@{ value = "a""\`n日本語"; group = 2 }) } }; $p = Join-Path $dir 'r.json'; Write-CwlJson $p $c; $d = Get-CwlConfig -Path $p; Assert-Equal "a""\`n日本語" $d.search.conditions[0].value; Assert-Equal ([Cwl.JsonTree]::Write($c)) ([Cwl.JsonTree]::Write($d)) }
+    It 'すべてのプリセット・レベル・正規化の規則をコンパイルできる' { $r = Get-TestRules; Assert-Equal @((Read-CwlJson (Join-Path $root 'config\analysis-presets.json')).presets).Count $r.Presets.Count; Assert-Equal @((Read-CwlJson (Join-Path $root 'config\log-level-rules.json')).rules | Where-Object { $_.enabled }).Count $r.LevelRules.Count; Assert-True ($null -ne (New-CwlNormalizationRules)) }
+}
+
+Describe '入力パスの扱い' {
+    It '日本語・空白・角括弧を含むパスを文字どおりに扱う' { $d = Join-Path $dir 'フォルダー [1] (a)'; [void][IO.Directory]::CreateDirectory($d); $p = Write-TestFile (Join-Path $d 'ログ [x].csv') "@timestamp,@message${n}2026-12-26 01:00:00.000,m"; $s = Invoke-TestAnalysis (Resolve-CwlInputFiles -Path $p); try { Assert-Equal 1 $s.Load.ValidRecords } finally { Close-CwlSession $s }; Assert-Equal 1 (Resolve-CwlInputFiles -Path $d).Count }
+    It 'フォルダーの再帰は指定した場合だけ行い、同じファイルを二重に読まない' { $d = Join-Path $dir 'rec'; [void][IO.Directory]::CreateDirectory("$d\sub"); [void](Write-TestFile "$d\a.csv" 'x'); [void](Write-TestFile "$d\sub\b.csv" 'x'); Assert-Equal 1 (Resolve-CwlInputFiles -Path $d).Count; Assert-Equal 2 (Resolve-CwlInputFiles -Path $d, "$d\a.csv" -Recurse).Count }
+    It '存在しないパスは、その場所を示すエラーにする' { Assert-Throws { Resolve-CwlInputFiles -Path (Join-Path $dir 'なし.csv') } 'なし\.csv' }
+}
+Complete-Tests

@@ -1,0 +1,14 @@
+# Windows PowerShell 5.1 で読み込むソースは、BOM 付き UTF-8 と CRLF に固定する。
+*.ps1   text eol=crlf
+*.psm1  text eol=crlf
+*.cs    text eol=crlf
+*.bat   text eol=crlf
+*.json  text eol=lf
+*.md    text eol=lf
+*.yml   text eol=lf
+*.txt   text eol=lf
+VERSION text eol=lf
+# サンプルは、文字コードと改行コードそのものが検証対象のため変換しない。
+samples/** -text
+*.xlsx  binary
+*.png   binary

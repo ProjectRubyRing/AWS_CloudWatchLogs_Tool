@@ -1,0 +1,12 @@
+@timestamp,@message,@logStream
+2026-12-26 01:30:00.100,"10:30:00,100 ERROR [com.example.OrderResource] (default task-3) order registration failed",ecs/back/0a1b2c3d4e5f60718293a4b5c6d7e8f9
+2026-12-26 01:30:00.101,org.hibernate.exception.JDBCConnectionException: Unable to acquire JDBC Connection,ecs/back/0a1b2c3d4e5f60718293a4b5c6d7e8f9
+2026-12-26 01:30:00.102,	at org.hibernate.exception.internal.SQLStateConversionDelegate.convert(SQLStateConversionDelegate.java:98),ecs/back/0a1b2c3d4e5f60718293a4b5c6d7e8f9
+2026-12-26 01:30:00.103,	at com.example.OrderRepository.save(OrderRepository.java:44),ecs/back/0a1b2c3d4e5f60718293a4b5c6d7e8f9
+2026-12-26 01:30:00.104,Caused by: jakarta.resource.ResourceException: IJ000453: Unable to get managed connection for java:jboss/datasources/AppDS,ecs/back/0a1b2c3d4e5f60718293a4b5c6d7e8f9
+2026-12-26 01:30:00.105,	at org.jboss.jca.core.connectionmanager.AbstractConnectionManager.getManagedConnection(AbstractConnectionManager.java:704),ecs/back/0a1b2c3d4e5f60718293a4b5c6d7e8f9
+2026-12-26 01:30:00.106,	... 24 more,ecs/back/0a1b2c3d4e5f60718293a4b5c6d7e8f9
+2026-12-26 01:30:00.107,Caused by: jakarta.resource.ResourceException: IJ000655: No managed connections available within configured blocking timeout (30000 [ms]),ecs/back/0a1b2c3d4e5f60718293a4b5c6d7e8f9
+2026-12-26 01:30:00.108,	at org.jboss.jca.core.connectionmanager.pool.mcp.SemaphoreConcurrentLinkedQueueManagedConnectionPool.getConnection(SemaphoreConcurrentLinkedQueueManagedConnectionPool.java:570),ecs/back/0a1b2c3d4e5f60718293a4b5c6d7e8f9
+2026-12-26 01:30:00.109,	... 28 more,ecs/back/0a1b2c3d4e5f60718293a4b5c6d7e8f9
+2026-12-26 01:30:05.010,"10:30:05,000 INFO  [com.example.OrderResource] (default task-3) GET /api/orders/9 completed in 31 ms",ecs/back/0a1b2c3d4e5f60718293a4b5c6d7e8f9

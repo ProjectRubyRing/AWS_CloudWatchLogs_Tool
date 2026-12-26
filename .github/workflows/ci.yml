@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-powershell:
+    name: Windows PowerShell 5.1
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Environment
+        run: |
+          "PowerShell $($PSVersionTable.PSVersion) / .NET $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full').Release)"
+          "Excel installed: $($null -ne [Type]::GetTypeFromProgID('Excel.Application'))"
+
+      - name: Syntax, source encoding and JSON
+        run: |
+          $bad = 0
+          Get-ChildItem -Recurse -File -Include *.ps1, *.psm1 | ForEach-Object {
+            $errors = $null; $tokens = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            foreach ($e in $errors) { $bad++; "$($_.FullName):$($e.Extent.StartLineNumber) $($e.Message)" }
+            $b = [IO.File]::ReadAllBytes($_.FullName)
+            if ($b.Length -lt 3 -or $b[0] -ne 0xEF -or $b[1] -ne 0xBB -or $b[2] -ne 0xBF) { $bad++; "$($_.FullName): UTF-8 BOM is missing" }
+          }
+          Get-ChildItem config -Filter *.json | ForEach-Object { try { [void](Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { $bad++; "$($_.Name): $($_.Exception.Message)" } }
+          if ($bad) { exit 1 }
+
+      - name: Unit tests
+        run: ./tests/Run-Tests.ps1 -Suite Unit -Parallel 2 -ResultPath TestResults-unit.json
+
+      - name: Integration tests (CLI, BAT)
+        run: ./tests/Run-Tests.ps1 -Suite Integration -Parallel 2 -ResultPath TestResults-integration.json
+
+      - name: GUI tests (off-screen)
+        run: ./tests/Run-Tests.ps1 -Suite Gui -ResultPath TestResults-gui.json
+
+      # Excel が入っていない環境では「未実施」と表示され、成功には数えない。
+      - name: Excel tests
+        run: ./tests/Run-Tests.ps1 -Suite Excel -ResultPath TestResults-excel.json
+
+      - name: Launch from BAT
+        shell: cmd
+        env:
+          CWL_NOPAUSE: "1"
+        run: |
+          call Start.bat -Version || exit /b 1
+          call Start-CLI.bat -InputPath samples\LogsInsights -OutputPath output -SearchPattern "ERROR|Exception" -Regex -NoExcel -Csv
+          if errorlevel 1 exit /b 1
+
+      - name: Performance (10,000 records, for reference)
+        run: ./tests/Performance/Measure-Performance.ps1 -Records 10000 -ResultPath perf-result.json
+
+      - name: Summary
+        if: always()
+        run: |
+          $lines = @('| Suite | Passed | Failed | Not run |', '|---|---|---|---|')
+          Get-ChildItem TestResults-*.json -ErrorAction SilentlyContinue | ForEach-Object { $r = Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json; $lines += "| $($_.BaseName -replace 'TestResults-') | $($r.passed) | $($r.failed) | $($r.skipped) |" }
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: |
+            TestResults-*.json
+            perf-result.json
+          if-no-files-found: ignore
+
+  # 本ツールの対象は Windows PowerShell 5.1。将来の移行に備えた参考情報として、分析部分だけを PowerShell 7 でも確認する。
+  powershell-7:
+    name: PowerShell 7 (reference)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        shell: pwsh
+        run: ./tests/Run-Tests.ps1 -Suite Unit -Parallel 2

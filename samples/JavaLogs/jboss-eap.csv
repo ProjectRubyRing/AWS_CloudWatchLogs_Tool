@@ -1,0 +1,82 @@
+@timestamp,@message
+2026-12-26 01:00:00.012,"10:00:00,012 INFO  [org.jboss.as] (MSC service thread 1-1) WFLYSRV0049: JBoss EAP 8.0.0.GA (WildFly Core 21.0.5.Final-redhat-00001) starting"
+2026-12-26 01:00:14.230,"10:00:14,230 INFO  [org.wildfly.extension.undertow] (MSC service thread 1-4) WFLYUT0006: Undertow HTTP listener default listening on 0.0.0.0:8080"
+2026-12-26 01:00:19.871,"10:00:19,871 INFO  [org.jboss.as] (Controller Boot Thread) WFLYSRV0025: JBoss EAP 8.0.0.GA started in 21034ms - Started 612 of 844 services"
+2026-12-26 01:01:00.000,"10:01:00,000 INFO  [com.example.OrderResource] (default task-1) requestId=req-0 GET /api/orders/0 completed in 143 ms"
+2026-12-26 01:01:37.000,"10:01:37,000 INFO  [com.example.OrderResource] (default task-2) requestId=req-1 GET /api/orders/1 completed in 294 ms"
+2026-12-26 01:02:14.000,"10:02:14,000 INFO  [com.example.OrderResource] (default task-3) requestId=req-2 GET /api/orders/2 completed in 109 ms"
+2026-12-26 01:02:51.000,"10:02:51,000 INFO  [com.example.OrderResource] (default task-4) requestId=req-3 GET /api/orders/3 completed in 140 ms"
+2026-12-26 01:03:28.000,"10:03:28,000 WARN  [org.jboss.jca.core.connectionmanager.pool.strategy.OnePool] (default task-5) IJ000604: Throwable while attempting to get a new connection: null"
+2026-12-26 01:04:05.000,"10:04:05,000 INFO  [com.example.OrderResource] (default task-6) requestId=req-5 GET /api/orders/5 completed in 133 ms"
+2026-12-26 01:04:42.000,"10:04:42,000 ERROR [io.undertow.request] (default task-1) UT005023: Exception handling request to /api/customers/106: java.lang.NullPointerException: Cannot invoke ""com.example.Customer.getName()"" because ""customer"" is null
+	at com.example.CustomerService.find(CustomerService.java:58)
+	at com.example.CustomerResource.get(CustomerResource.java:31)
+	at org.jboss.resteasy.core.MethodInjectorImpl.invoke(MethodInjectorImpl.java:170)"
+2026-12-26 01:05:19.000,"10:05:19,000 ERROR [com.example.OrderResource] (default task-2) requestId=req-7 order registration failed
+org.hibernate.exception.JDBCConnectionException: Unable to acquire JDBC Connection
+	at org.hibernate.exception.internal.SQLStateConversionDelegate.convert(SQLStateConversionDelegate.java:98)
+	at com.example.OrderRepository.save(OrderRepository.java:44)
+Caused by: jakarta.resource.ResourceException: IJ000453: Unable to get managed connection for java:jboss/datasources/AppDS
+	at org.jboss.jca.core.connectionmanager.AbstractConnectionManager.getManagedConnection(AbstractConnectionManager.java:704)
+	... 24 more
+Caused by: jakarta.resource.ResourceException: IJ000655: No managed connections available within configured blocking timeout (30000 [ms])
+	at org.jboss.jca.core.connectionmanager.pool.mcp.SemaphoreConcurrentLinkedQueueManagedConnectionPool.getConnection(SemaphoreConcurrentLinkedQueueManagedConnectionPool.java:570)
+	... 28 more"
+2026-12-26 01:05:56.000,"10:05:56,000 INFO  [com.example.OrderResource] (default task-3) requestId=req-8 GET /api/orders/8 completed in 117 ms"
+2026-12-26 01:06:33.000,"10:06:33,000 INFO  [com.example.OrderResource] (default task-4) requestId=req-9 GET /api/orders/9 completed in 269 ms"
+2026-12-26 01:07:10.000,"10:07:10,000 INFO  [com.example.OrderResource] (default task-5) requestId=req-10 GET /api/orders/10 completed in 287 ms"
+2026-12-26 01:07:47.000,"10:07:47,000 INFO  [com.example.OrderResource] (default task-6) requestId=req-11 GET /api/orders/11 completed in 174 ms"
+2026-12-26 01:08:24.000,"10:08:24,000 INFO  [com.example.OrderResource] (default task-1) requestId=req-12 GET /api/orders/12 completed in 39 ms"
+2026-12-26 01:09:01.000,"10:09:01,000 WARN  [org.jboss.jca.core.connectionmanager.pool.strategy.OnePool] (default task-2) IJ000604: Throwable while attempting to get a new connection: null"
+2026-12-26 01:09:38.000,"10:09:38,000 INFO  [com.example.OrderResource] (default task-3) requestId=req-14 GET /api/orders/14 completed in 168 ms"
+2026-12-26 01:10:15.000,"10:10:15,000 INFO  [com.example.OrderResource] (default task-4) requestId=req-15 GET /api/orders/15 completed in 167 ms"
+2026-12-26 01:10:52.000,"10:10:52,000 INFO  [com.example.OrderResource] (default task-5) requestId=req-16 GET /api/orders/16 completed in 243 ms"
+2026-12-26 01:11:29.000,"10:11:29,000 INFO  [com.example.OrderResource] (default task-6) requestId=req-17 GET /api/orders/17 completed in 315 ms"
+2026-12-26 01:12:06.000,"10:12:06,000 ERROR [com.example.OrderResource] (default task-1) requestId=req-18 order registration failed
+org.hibernate.exception.JDBCConnectionException: Unable to acquire JDBC Connection
+	at org.hibernate.exception.internal.SQLStateConversionDelegate.convert(SQLStateConversionDelegate.java:98)
+	at com.example.OrderRepository.save(OrderRepository.java:44)
+Caused by: jakarta.resource.ResourceException: IJ000453: Unable to get managed connection for java:jboss/datasources/AppDS
+	at org.jboss.jca.core.connectionmanager.AbstractConnectionManager.getManagedConnection(AbstractConnectionManager.java:704)
+	... 24 more
+Caused by: jakarta.resource.ResourceException: IJ000655: No managed connections available within configured blocking timeout (30000 [ms])
+	at org.jboss.jca.core.connectionmanager.pool.mcp.SemaphoreConcurrentLinkedQueueManagedConnectionPool.getConnection(SemaphoreConcurrentLinkedQueueManagedConnectionPool.java:570)
+	... 28 more"
+2026-12-26 01:12:43.000,"10:12:43,000 ERROR [io.undertow.request] (default task-2) UT005023: Exception handling request to /api/customers/119: java.lang.NullPointerException: Cannot invoke ""com.example.Customer.getName()"" because ""customer"" is null
+	at com.example.CustomerService.find(CustomerService.java:58)
+	at com.example.CustomerResource.get(CustomerResource.java:31)
+	at org.jboss.resteasy.core.MethodInjectorImpl.invoke(MethodInjectorImpl.java:170)"
+2026-12-26 01:13:20.000,"10:13:20,000 INFO  [com.example.OrderResource] (default task-3) requestId=req-20 GET /api/orders/20 completed in 148 ms"
+2026-12-26 01:13:57.000,"10:13:57,000 INFO  [com.example.OrderResource] (default task-4) requestId=req-21 GET /api/orders/21 completed in 118 ms"
+2026-12-26 01:14:34.000,"10:14:34,000 WARN  [org.jboss.jca.core.connectionmanager.pool.strategy.OnePool] (default task-5) IJ000604: Throwable while attempting to get a new connection: null"
+2026-12-26 01:15:11.000,"10:15:11,000 INFO  [com.example.OrderResource] (default task-6) requestId=req-23 GET /api/orders/23 completed in 109 ms"
+2026-12-26 01:15:48.000,"10:15:48,000 INFO  [com.example.OrderResource] (default task-1) requestId=req-24 GET /api/orders/24 completed in 91 ms"
+2026-12-26 01:16:25.000,"10:16:25,000 INFO  [com.example.OrderResource] (default task-2) requestId=req-25 GET /api/orders/25 completed in 99 ms"
+2026-12-26 01:17:02.000,"10:17:02,000 INFO  [com.example.OrderResource] (default task-3) requestId=req-26 GET /api/orders/26 completed in 262 ms"
+2026-12-26 01:17:39.000,"10:17:39,000 INFO  [com.example.OrderResource] (default task-4) requestId=req-27 GET /api/orders/27 completed in 307 ms"
+2026-12-26 01:18:16.000,"10:18:16,000 INFO  [com.example.OrderResource] (default task-5) requestId=req-28 GET /api/orders/28 completed in 154 ms"
+2026-12-26 01:18:53.000,"10:18:53,000 ERROR [com.example.OrderResource] (default task-6) requestId=req-29 order registration failed
+org.hibernate.exception.JDBCConnectionException: Unable to acquire JDBC Connection
+	at org.hibernate.exception.internal.SQLStateConversionDelegate.convert(SQLStateConversionDelegate.java:98)
+	at com.example.OrderRepository.save(OrderRepository.java:44)
+Caused by: jakarta.resource.ResourceException: IJ000453: Unable to get managed connection for java:jboss/datasources/AppDS
+	at org.jboss.jca.core.connectionmanager.AbstractConnectionManager.getManagedConnection(AbstractConnectionManager.java:704)
+	... 24 more
+Caused by: jakarta.resource.ResourceException: IJ000655: No managed connections available within configured blocking timeout (30000 [ms])
+	at org.jboss.jca.core.connectionmanager.pool.mcp.SemaphoreConcurrentLinkedQueueManagedConnectionPool.getConnection(SemaphoreConcurrentLinkedQueueManagedConnectionPool.java:570)
+	... 28 more"
+2026-12-26 01:19:30.000,"10:19:30,000 INFO  [com.example.OrderResource] (default task-1) requestId=req-30 GET /api/orders/30 completed in 42 ms"
+2026-12-26 01:20:07.000,"10:20:07,000 WARN  [org.jboss.jca.core.connectionmanager.pool.strategy.OnePool] (default task-2) IJ000604: Throwable while attempting to get a new connection: null"
+2026-12-26 01:20:44.000,"10:20:44,000 ERROR [io.undertow.request] (default task-3) UT005023: Exception handling request to /api/customers/132: java.lang.NullPointerException: Cannot invoke ""com.example.Customer.getName()"" because ""customer"" is null
+	at com.example.CustomerService.find(CustomerService.java:58)
+	at com.example.CustomerResource.get(CustomerResource.java:31)
+	at org.jboss.resteasy.core.MethodInjectorImpl.invoke(MethodInjectorImpl.java:170)"
+2026-12-26 01:21:21.000,"10:21:21,000 INFO  [com.example.OrderResource] (default task-4) requestId=req-33 GET /api/orders/33 completed in 305 ms"
+2026-12-26 01:21:58.000,"10:21:58,000 INFO  [com.example.OrderResource] (default task-5) requestId=req-34 GET /api/orders/34 completed in 149 ms"
+2026-12-26 01:22:35.000,"10:22:35,000 INFO  [com.example.OrderResource] (default task-6) requestId=req-35 GET /api/orders/35 completed in 309 ms"
+2026-12-26 01:23:12.000,"10:23:12,000 INFO  [com.example.OrderResource] (default task-1) requestId=req-36 GET /api/orders/36 completed in 216 ms"
+2026-12-26 01:23:49.000,"10:23:49,000 INFO  [com.example.OrderResource] (default task-2) requestId=req-37 GET /api/orders/37 completed in 105 ms"
+2026-12-26 01:24:26.000,"10:24:26,000 INFO  [com.example.OrderResource] (default task-3) requestId=req-38 GET /api/orders/38 completed in 175 ms"
+2026-12-26 01:25:03.000,"10:25:03,000 INFO  [com.example.OrderResource] (default task-4) requestId=req-39 GET /api/orders/39 completed in 290 ms"
+2026-12-26 01:26:00.500,"10:26:00,500 INFO  [org.jboss.as.server] (Thread-1) WFLYSRV0220: Server shutdown has been requested via an OS signal"
+2026-12-26 01:26:02.910,"10:26:02,910 INFO  [org.jboss.as] (MSC service thread 1-2) WFLYSRV0050: JBoss EAP 8.0.0.GA stopped in 2388ms"
