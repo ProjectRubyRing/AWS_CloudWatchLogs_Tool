@@ -36,7 +36,7 @@ if "%CWL_EXIT%"=="0" goto :end
 echo.
 echo The tool ended with exit code %CWL_EXIT%.
 set "CWL_HELP=%~dp0docs\messages\start-failed.txt"
-"%CWL_PS%" -NoProfile -Command "if (Test-Path -LiteralPath $env:CWL_HELP) { Get-Content -LiteralPath $env:CWL_HELP -Encoding UTF8 }; Get-ExecutionPolicy -List | Out-String"
+"%CWL_PS%" -NoProfile -Command "try { [Console]::OutputEncoding = if ([Text.Encoding]::Default.CodePage -in 932, 65001) { [Text.Encoding]::Default } else { New-Object Text.UTF8Encoding $false } } catch {}; if (Test-Path -LiteralPath $env:CWL_HELP) { Get-Content -LiteralPath $env:CWL_HELP -Encoding UTF8 }; Get-ExecutionPolicy -List | Out-String"
 if not defined CWL_NOPAUSE pause
 goto :end
 
