@@ -176,7 +176,9 @@ namespace Cwl
             if (h < 0 || h > 24 || mi < 0 || mi > 59 || se < 0 || se > 60) return false;
             if (h == 24 && (mi != 0 || se != 0 || frac != 0)) return false;
             ticks = new DateTime(y, mo, d).Ticks + h * TimeSpan.TicksPerHour + mi * TimeSpan.TicksPerMinute + se * TimeSpan.TicksPerSecond + frac;
-            return true;
+            // 24:00:00 は翌日 0 時になる。9999-12-31 24:00:00 のように範囲を超える加算は、ここで拒否する。
+            // 呼び出し側の new DateTime(ticks) が例外を投げると、1 件の不正な日時でファイル全体の読み込みが止まる。
+            return ticks >= 0 && ticks <= MaxTicks;
         }
 
         /// <summary>yyyy-MM-dd[T ]HH:mm[:ss[.,fffffffff]][ ][Z|±HH[:]mm|UTC|GMT|JST] と、区切りが / の形式。</summary>
@@ -365,6 +367,7 @@ namespace Cwl
             kind = TsKind.WithZone;
             if (!TryZone(zone, 0, out off)) { utcTicks = Unknown; reason = "タイムゾーンを解釈できません"; return false; }
             utcTicks = local - off;
+            if (utcTicks < 0 || utcTicks > MaxTicks) { utcTicks = Unknown; reason = "日時の範囲を超えています"; return false; }
             return true;
         }
 
@@ -380,22 +383,27 @@ namespace Cwl
                 return true;
             }
             // 夏時間のある地域。1 時間単位でオフセットを保持し、切り替えのある時間帯だけ個別に判定する。
+            if (local < 0 || local > MaxTicks) { reason = "日時の範囲を超えています"; return false; }
             long hour = local / TimeSpan.TicksPerHour;
-            if (hour == _cacheHour) { utcTicks = local - _cacheOffset; return true; }
-            DateTime dt = new DateTime(local, DateTimeKind.Unspecified);
-            if (_zone.IsInvalidTime(dt)) { reason = "夏時間への切り替えにより存在しない時刻です (" + _zone.Id + ")"; return false; }
-            bool ambiguous = _zone.IsAmbiguousTime(dt);
-            if (ambiguous) AmbiguousLocalTimes++;
-            long off = ambiguous ? _zone.BaseUtcOffset.Ticks : _zone.GetUtcOffset(dt).Ticks;
-            DateTime start = new DateTime(hour * TimeSpan.TicksPerHour, DateTimeKind.Unspecified);
-            DateTime end = start.AddTicks(TimeSpan.TicksPerHour - 1);
-            if (!ambiguous && !_zone.IsInvalidTime(start) && !_zone.IsInvalidTime(end) && !_zone.IsAmbiguousTime(start) && !_zone.IsAmbiguousTime(end)
-                && _zone.GetUtcOffset(start).Ticks == off && _zone.GetUtcOffset(end).Ticks == off)
+            if (hour == _cacheHour) utcTicks = local - _cacheOffset;
+            else
             {
-                _cacheHour = hour;
-                _cacheOffset = off;
+                DateTime dt = new DateTime(local, DateTimeKind.Unspecified);
+                if (_zone.IsInvalidTime(dt)) { reason = "夏時間への切り替えにより存在しない時刻です (" + _zone.Id + ")"; return false; }
+                bool ambiguous = _zone.IsAmbiguousTime(dt);
+                if (ambiguous) AmbiguousLocalTimes++;
+                long off = ambiguous ? _zone.BaseUtcOffset.Ticks : _zone.GetUtcOffset(dt).Ticks;
+                DateTime start = new DateTime(hour * TimeSpan.TicksPerHour, DateTimeKind.Unspecified);
+                DateTime end = start.AddTicks(TimeSpan.TicksPerHour - 1);
+                if (!ambiguous && !_zone.IsInvalidTime(start) && !_zone.IsInvalidTime(end) && !_zone.IsAmbiguousTime(start) && !_zone.IsAmbiguousTime(end)
+                    && _zone.GetUtcOffset(start).Ticks == off && _zone.GetUtcOffset(end).Ticks == off)
+                {
+                    _cacheHour = hour;
+                    _cacheOffset = off;
+                }
+                utcTicks = local - off;
             }
-            utcTicks = local - off;
+            if (utcTicks < 0 || utcTicks > MaxTicks) { utcTicks = Unknown; reason = "日時の範囲を超えています"; return false; }
             return true;
         }
     }

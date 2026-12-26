@@ -27,7 +27,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests\Run-Tests.ps
 |---|---|
 | `Csv.Tests.ps1` | RFC 4180 の解析 (引用符内のカンマ・改行・空行)、不正なレコードの検出と復帰、バッファーの境目、100 万文字の項目、種を固定した 2,000 件の往復、文字コード 5 種の判定、SHA-256、件数の整合、入力を変更しないこと |
 | `Format.Tests.ps1` | 形式 A～H の判定、区切り文字・ヘッダーの推定、列の割り当ての変更、集計結果を再集計しないこと |
-| `Time.Tests.ps1` | 日時の書式 21 種、不正な日時 8 種、タイムゾーンの扱い、夏時間、日付だけの指定、集計区間の境界 |
+| `Time.Tests.ps1` | 日時の書式 21 種、不正な日時 9 種、タイムゾーンの扱い、夏時間、日付だけの指定、集計区間の境界 |
 | `Search.Tests.ps1` | 一致方法、AND / OR / NOT、優先順位、比較、正規表現の設定、制限時間、除外、件数の内訳、日時範囲の両端、条件の表記から同じ検索を再現できること |
 | `Analysis.Tests.ps1` | ログレベル、統計値、時系列、タスク別、例外の連鎖、正規化、重複、関連ログ、異常候補、閾値、並列数を変えても結果が同じこと |
 | `Security.Tests.ps1` | マスキング、数式への対策、通信・動的実行・ポリシー変更を含まないこと (ソースの検査)、ソースの文字コード、設定の検証、特殊な文字を含むパス |
@@ -57,11 +57,11 @@ Excel の検証は、(a) 別の Excel で開いて値を読む方法と、(b) XL
 
 | 種類 | ファイル | 成功 | 失敗 | 未実施 |
 |---|---|--:|--:|--:|
-| 単体 | Csv / Format / Time / Search / Analysis / Security | 38 / 20 / 42 / 49 / 45 / 53 | 0 | 0 |
+| 単体 | Csv / Format / Time / Search / Analysis / Security | 38 / 20 / 43 / 49 / 45 / 53 | 0 | 0 |
 | 統合 | Cli / Docs | 12 / 19 | 0 | 0 |
 | 画面 | Gui | 21 | 0 | 0 |
 | Excel | ExcelReport / ExcelMask / ExcelLimits / ExcelFailure / ExcelEdge | 33 / 21 / 4 / 5 / 7 | 0 | 0 |
-| **合計** | | **369** | **0** | **0** |
+| **合計** | | **370** | **0** | **0** |
 
 補助的な確認として、単体テスト 247 件を PowerShell 7.7.1 でも実行し、すべて成功した。本ツールの対象は Windows PowerShell 5.1 であり、PowerShell 7 での画面と Excel 出力は対象外。
 

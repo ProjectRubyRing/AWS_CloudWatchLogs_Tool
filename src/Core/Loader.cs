@@ -600,6 +600,7 @@ namespace Cwl
 
             public void Mark(LogStore store, LoadResult result)
             {
+                BySecond byIdB = new BySecond(_ib);
                 // 1. イベント ID / @ptr の一致
                 if (_withId > 1)
                 {
@@ -615,8 +616,15 @@ namespace Cwl
                         while (z < w && idKeys[z] == idKeys[a]) z++;
                         if (z - a > 1)
                         {
-                            Array.Sort(idSeqs, a, z - a);
-                            for (int i = a + 1; i < z; i++) if (_ib[idSeqs[i]] == _ib[idSeqs[a]]) { SetDup(store, idSeqs[i], 1); result.DuplicateById++; }
+                            // 前半 64 ビットが同じ組の中に、後半が異なるハッシュが混ざることがある。後半ごとに束ねないと、別の値の重複を取りこぼす。
+                            Array.Sort(idSeqs, a, z - a, byIdB);
+                            for (int i = a; i < z; )
+                            {
+                                int j = i + 1;
+                                while (j < z && _ib[idSeqs[j]] == _ib[idSeqs[i]]) j++;
+                                for (int k = i + 1; k < j; k++) { SetDup(store, idSeqs[k], 1); result.DuplicateById++; }
+                                i = j;
+                            }
                         }
                         a = z;
                     }
@@ -628,6 +636,7 @@ namespace Cwl
                 int[] seqs = new int[n];
                 for (int i = 0; i < n; i++) { keys[i] = _ca[i]; seqs[i] = i; }
                 Array.Sort(keys, seqs);
+                BySecond byContentB = new BySecond(_cb);
                 List<int> group = new List<int>();
                 int s = 0;
                 while (s < n)
@@ -636,11 +645,16 @@ namespace Cwl
                     while (e < n && keys[e] == keys[s]) e++;
                     if (e - s > 1)
                     {
-                        Array.Sort(seqs, s, e - s);
-                        group.Clear();
-                        ulong b = _cb[seqs[s]];
-                        for (int i = s; i < e; i++) if (_cb[seqs[i]] == b && store.Index[seqs[i]].DupKind == 0) group.Add(seqs[i]);
-                        if (group.Count > 1) MarkContentGroup(store, group, result);
+                        Array.Sort(seqs, s, e - s, byContentB);
+                        for (int i = s; i < e;)
+                        {
+                            int j = i + 1;
+                            while (j < e && _cb[seqs[j]] == _cb[seqs[i]]) j++;
+                            group.Clear();
+                            for (int k = i; k < j; k++) if (store.Index[seqs[k]].DupKind == 0) group.Add(seqs[k]);
+                            if (group.Count > 1) MarkContentGroup(store, group, result);
+                            i = j;
+                        }
                     }
                     s = e;
                 }
@@ -678,6 +692,18 @@ namespace Cwl
                         continue;
                     }
                     foreach (int seq in l) { SetDup(store, seq, 2); result.DuplicateAcrossFiles++; }
+                }
+            }
+
+            /// <summary>ハッシュの後半 64 ビット、同じなら読み込み順 (通し番号) で並べる。</summary>
+            private sealed class BySecond : IComparer<int>
+            {
+                private readonly ChunkedArray<ulong> _b;
+                public BySecond(ChunkedArray<ulong> b) { _b = b; }
+                public int Compare(int x, int y)
+                {
+                    int c = _b[x].CompareTo(_b[y]);
+                    return c != 0 ? c : x.CompareTo(y);
                 }
             }
 

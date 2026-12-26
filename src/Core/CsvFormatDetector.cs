@@ -290,6 +290,8 @@ namespace Cwl
             if (string.IsNullOrWhiteSpace(v) || v.Length > 64) return false;
             long t; TsKind k; string why;
             if (!tp.TryParse(v, out t, out k, out why)) return false;
+            // 解析結果が DateTime の範囲外だと、ここで例外になり形式判定全体が止まる。
+            if (t < 0 || t > DateTime.MaxValue.Ticks) return false;
             // 数値は Epoch の候補になりやすいため、2000 年から 2100 年の範囲だけを日時とみなす。
             int year = new DateTime(t).Year;
             return year >= 2000 && year <= 2100;

@@ -16,7 +16,7 @@ Describe '日時の解析' {
     )
     foreach ($c in $cases) { It "「$($c[0])」" { $r = Convert-Time $c[0]; Assert-Equal $c[1] $r.Iso; Assert-Equal $c[2] $r.Kind }.GetNewClosure() }
     It 'タイムゾーン情報のない日時だけが、入力タイムゾーンの影響を受ける' { Assert-Equal '2026-12-26T01:00:00.0000000' (Convert-Time '2026-12-26 10:00:00' $jst).Iso; Assert-Equal '2026-12-26T10:00:00.0000000' (Convert-Time '2026-12-26T10:00:00Z' $jst).Iso; Assert-Equal '2026-12-26T01:00:00.0000000' (Convert-Time '1798246800' $jst).Iso }
-    foreach ($c in @('', '空'), @('2026-02-30 00:00:00', '存在しない'), @('2026-12-26 25:00:00', '存在しない'), @('1.79825E+12', '指数表記'), @('12/26/2026 01:00:00', '順序'), @('10:00:00', '日付'), @('abc', '解釈できません'), @('2026-12-26 10:00:00 EST', '解釈できません')) { It "不正な値「$($c[0])」は理由を示して失敗する" { $r = Convert-Time $c[0]; Assert-Equal 'Failed' $r.Kind; Assert-Match $c[1] $r.Reason }.GetNewClosure() }
+    foreach ($c in @('', '空'), @('2026-02-30 00:00:00', '存在しない'), @('2026-12-26 25:00:00', '存在しない'), @('9999-12-31 24:00:00', '存在しない'), @('1.79825E+12', '指数表記'), @('12/26/2026 01:00:00', '順序'), @('10:00:00', '日付'), @('abc', '解釈できません'), @('2026-12-26 10:00:00 EST', '解釈できません')) { It "不正な値「$($c[0])」は理由を示して失敗する" { $r = Convert-Time $c[0]; Assert-Equal 'Failed' $r.Kind; Assert-Match $c[1] $r.Reason }.GetNewClosure() }
     It '書式を指定して解析できる' { Assert-Equal '2026-12-26T01:02:03.0000000' (Convert-Time '12/26/2026 01:02:03' $utc 'Auto' 'MM/dd/yyyy HH:mm:ss').Iso; Assert-Match '書式' (Convert-Time '2026-12-26' $utc 'Auto' 'MM/dd/yyyy').Reason }
     It 'Epoch の単位を指定できる' { Assert-Equal '2026-12-26T01:00:00.0000000' (Convert-Time '1798246800' $utc 'Seconds').Iso; Assert-Equal '1970-01-21T19:30:46.8000000' (Convert-Time '1798246800' $utc 'Milliseconds').Iso }
     It '夏時間: 存在しない時刻は失敗、重複する時刻は標準時とする' {
