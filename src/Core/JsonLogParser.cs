@@ -26,18 +26,46 @@ namespace Cwl
         public readonly List<JsonField> Fields = new List<JsonField>();
         /// <summary>項目数の上限に達し、以降の項目を平坦化しなかった場合に true (原文は保持される)。</summary>
         public bool Truncated;
+        /// <summary>直前の TryParse が正常終了した直後の文字位置。</summary>
+        public int EndIndex;
 
         /// <summary>start 位置から始まる JSON オブジェクトを解析する。</summary>
         public bool TryParse(string s, int start)
         {
             Fields.Clear();
             Truncated = false;
+            EndIndex = start;
             _s = s;
             _i = start;
             if (s == null) return false;
             SkipWs();
             if (_i >= s.Length || s[_i] != '{') return false;
-            return Value("", 0);
+            if (!Value("", 0)) return false;
+            EndIndex = _i;
+            return true;
+        }
+
+        /// <summary>start 位置から末尾まで (末尾の空白・改行を除く) 全体が 1 つの JSON オブジェクトである場合に true。</summary>
+        public bool TryParseWhole(string s, int start)
+        {
+            if (!TryParse(s, start)) return false;
+            SkipWs();
+            return _i == s.Length;
+        }
+
+        /// <summary>{"log":"{...}"} のように JSON が文字列として入れ子になっている場合、内側も平坦化して先頭へ追加する。</summary>
+        public void ExpandNested()
+        {
+            for (int i = 0; i < Fields.Count && i < 50; i++)
+            {
+                JsonField f = Fields[i];
+                if (f.Kind != 's' || f.Value.Length < 2 || f.Value[0] != '{') continue;
+                if (!(NameEquals(f.Key, "log") || NameEquals(f.Key, "message") || NameEquals(f.Key, "msg"))) continue;
+                JsonDocument inner = new JsonDocument();
+                if (!inner.TryParseWhole(f.Value, 0)) continue;
+                Fields.InsertRange(0, inner.Fields); // 内側のフィールドを優先して参照する
+                return;
+            }
         }
 
         /// <summary>大文字・小文字、記号 (_ - . @) の違いを無視してキーを探す。先に見つかったものを返す。</summary>

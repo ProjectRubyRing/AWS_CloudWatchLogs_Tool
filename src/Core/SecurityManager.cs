@@ -26,8 +26,10 @@ namespace Cwl
         private readonly bool _numbered;
         private readonly Dictionary<string, string> _tokens = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _counters = new Dictionary<string, int>(StringComparer.Ordinal);
+        private readonly HashSet<string> _emitted = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, MaskRule> _byName = new Dictionary<string, MaskRule>(StringComparer.OrdinalIgnoreCase);
         private readonly List<KeyValuePair<string, string>> _literals = new List<KeyValuePair<string, string>>();
+        private bool _probing;
         private const string Probe = "Abcd1234Efgh5678Ijkl";
         public long Timeouts;
 
@@ -49,19 +51,20 @@ namespace Cwl
 
         public string Mask(string s)
         {
-            if (string.IsNullOrEmpty(s) || s.Length < 3) return s;
+            if (string.IsNullOrEmpty(s)) return s;
             for (int i = 0; i < _regex.Count; i++)
             {
                 try
                 {
                     if (!_regex[i].IsMatch(s)) continue;
                     MaskRule rule = _rules[i];
-                    s = _regex[i].Replace(s, delegate(Match m) { return Replace(rule, m); });
+                    string cur = s;
+                    s = _regex[i].Replace(cur, delegate(Match m) { return Replace(rule, m, cur); });
                 }
                 catch (RegexMatchTimeoutException)
                 {
                     // 照合しきれなかった文字列をそのまま出力すると漏えいにつながるため、全体を伏せる。
-                    Timeouts++;
+                    if (!_probing) Timeouts++;
                     return "[MASKED: 判定できないため全体を非表示]";
                 }
             }
@@ -78,12 +81,25 @@ namespace Cwl
             if (string.IsNullOrEmpty(value)) return value;
             MaskRule rule = RuleForName(name);
             if (rule == null) return Mask(value);
-            rule.Hits++;
+            if (!_probing) rule.Hits++;
             return Token(rule, value.Trim());
         }
 
         /// <summary>項目名だけで値を機密とみなす場合に true。</summary>
         public bool IsSensitiveName(string name) { return RuleForName(name) != null; }
+
+        // 正規化や切り出しの後では機密列の境界を復元できないため、該当する抜粋は全体を伏せる。
+        public string MaskExcerpt(LoadResult load, int seq, string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            InputFile file = load.Store.Files[load.Store.Index[seq].FileId];
+            for (int i = 0; i < file.ColumnNames.Length; i++)
+            {
+                if (file.ColMessage >= 0 ? i != file.ColMessage : i == file.ColTimestamp || i == file.ColPtr) continue;
+                if (IsSensitiveName(file.ColumnNames[i])) return "[MASKED: 機密列を含む本文のため非表示]";
+            }
+            return Mask(text);
+        }
 
         private MaskRule RuleForName(string name)
         {
@@ -112,37 +128,43 @@ namespace Cwl
         public void Learn(IEnumerable<string> values, LoadResult load, IEnumerable<int[]> views, int maxScan)
         {
             List<string> rest = new List<string>();
-            foreach (string v in values) if (!string.IsNullOrEmpty(v) && v.Trim().Length >= 3 && Mask(v) == v && !rest.Contains(v.Trim())) rest.Add(v.Trim());
-            if (rest.Count == 0) return;
-            int[] seen = new int[rest.Count], hidden = new int[rest.Count];
-            using (LogStore.Reader rd = load.Store.OpenReader())
+            int[] seen = null, hidden = null;
+            _probing = true;
+            try
             {
-                foreach (int[] view in views)
+                foreach (string v in values) if (!string.IsNullOrEmpty(v) && v.Trim().Length >= 3 && Mask(v) == v && !rest.Contains(v.Trim())) rest.Add(v.Trim());
+                if (rest.Count == 0) return;
+                seen = new int[rest.Count];
+                hidden = new int[rest.Count];
+                using (LogStore.Reader rd = load.Store.OpenReader())
                 {
-                    for (int i = 0; i < view.Length && i < maxScan; i++)
+                    foreach (int[] view in views)
                     {
-                        LogRecord r = rd.Read(view[i]);
-                        for (int k = 0; k < rest.Count; k++)
+                        for (int i = 0; i < view.Length && i < maxScan; i++)
                         {
-                            if (seen[k] >= 100) continue;
-                            bool found = false, left = false;
-                            for (int c = 0; c < r.Fields.Length; c++)
+                            LogRecord r = rd.Read(view[i]);
+                            for (int k = 0; k < rest.Count; k++)
                             {
-                                if (r.Fields[c] == null || r.Fields[c].IndexOf(rest[k], StringComparison.OrdinalIgnoreCase) < 0) continue;
-                                found = true;
-                                if (MaskField(r.File.ColumnNames[c], r.Fields[c]).IndexOf(rest[k], StringComparison.OrdinalIgnoreCase) >= 0) { left = true; break; }
+                                if (seen[k] >= 100) continue;
+                                bool found = false, left = false;
+                                for (int c = 0; c < r.Fields.Length; c++)
+                                {
+                                    if (r.Fields[c] == null || r.Fields[c].IndexOf(rest[k], StringComparison.OrdinalIgnoreCase) < 0) continue;
+                                    found = true;
+                                    if (MaskField(r.File.ColumnNames[c], r.Fields[c]).IndexOf(rest[k], StringComparison.OrdinalIgnoreCase) >= 0) { left = true; break; }
+                                }
+                                if (found) { seen[k]++; if (!left) hidden[k]++; }
                             }
-                            if (found) { seen[k]++; if (!left) hidden[k]++; }
                         }
                     }
                 }
             }
+            finally { _probing = false; }
             MaskRule literal = new MaskRule();
             literal.Id = "condition";
             literal.Name = "検索条件などに指定した機密情報";
             literal.Label = "SECRET";
             for (int k = 0; k < rest.Count; k++) if (seen[k] > 0 && seen[k] == hidden[k]) { literal.Hits++; _literals.Add(new KeyValuePair<string, string>(rest[k], Token(literal, rest[k]))); }
-            foreach (MaskRule r in _rules) r.Hits = 0; // 確認のための照合は、伏せた件数に含めない
             if (literal.Hits > 0) _rules.Add(literal);
         }
 
@@ -156,12 +178,21 @@ namespace Cwl
             return sb.Append(s, from, s.Length - from).ToString();
         }
 
-        private string Replace(MaskRule rule, Match m)
+        private bool IsEmittedToken(string secret, Group g, string source)
+        {
+            if (secret.StartsWith("[MASKED:", StringComparison.Ordinal)) return true;
+            if (_emitted.Contains(secret)) return true;
+            // 「password=[AWS-SECRET-1]」のように、正規表現の都合で末尾の「]」を含まずに一致した既発行トークンも二重置換しない。
+            if (g.Success && secret[0] == '[' && g.Index + g.Length < source.Length && source[g.Index + g.Length] == ']' && _emitted.Contains(secret + "]")) return true;
+            return false;
+        }
+
+        private string Replace(MaskRule rule, Match m, string source)
         {
             Group g = m.Groups["v"];
             string secret = g.Success ? g.Value : m.Value;
-            if (secret.Length == 0 || secret.StartsWith("[MASKED:", StringComparison.Ordinal)) return m.Value;
-            rule.Hits++;
+            if (secret.Length == 0 || IsEmittedToken(secret, g, source)) return m.Value;
+            if (!_probing) rule.Hits++;
             string token = Token(rule, secret);
             if (!g.Success) return token;
             return m.Value.Substring(0, g.Index - m.Index) + token + m.Value.Substring(g.Index - m.Index + g.Length);
@@ -169,6 +200,7 @@ namespace Cwl
 
         private string Token(MaskRule rule, string secret)
         {
+            if (_probing) return "[MASKED:" + rule.Label + "]";
             string token;
             if (_numbered)
             {
@@ -180,9 +212,14 @@ namespace Cwl
                     _counters[rule.Label] = ++n;
                     token = "[" + rule.Label + "-" + n.ToString(CultureInfo.InvariantCulture) + "]";
                     _tokens[key] = token;
+                    _emitted.Add(token);
                 }
             }
-            else token = "[MASKED:" + rule.Label + "]";
+            else
+            {
+                token = "[MASKED:" + rule.Label + "]";
+                _emitted.Add(token);
+            }
             return token;
         }
     }

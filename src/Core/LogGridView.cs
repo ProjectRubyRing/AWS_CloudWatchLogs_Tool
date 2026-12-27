@@ -31,7 +31,6 @@ namespace Cwl
         private TermMatcher[] _terms = new TermMatcher[0];
         private readonly Dictionary<int, LogRecord> _cache = new Dictionary<int, LogRecord>();
         private readonly Queue<int> _fifo = new Queue<int>();
-        private readonly List<KeyValuePair<int, int>> _spans = new List<KeyValuePair<int, int>>();
         private Font _bold;
 
         public LogGridView()
@@ -271,36 +270,53 @@ namespace Cwl
             int[] idx = new int[n];
             for (int i = 0; i < n; i++) idx[i] = i;
             Comparison<int> cmp;
-            if (key == "time" || key == "no") cmp = delegate(int a, int b) { return store.Index[view[a]].UtcTicks.CompareTo(store.Index[view[b]].UtcTicks); };
+            if (key == "time" || key == "no")
+            {
+                cmp = delegate(int a, int b)
+                {
+                    long ta = store.Index[view[a]].UtcTicks;
+                    long tb = store.Index[view[b]].UtcTicks;
+                    if (ta == TimestampParser.Unknown) ta = long.MaxValue;
+                    if (tb == TimestampParser.Unknown) tb = long.MaxValue;
+                    return ta.CompareTo(tb);
+                };
+            }
             else if (key == "level") cmp = delegate(int a, int b) { return store.Index[view[a]].Level.CompareTo(store.Index[view[b]].Level); };
             else if (key == "status") cmp = delegate(int a, int b) { return store.Index[view[a]].HttpStatus.CompareTo(store.Index[view[b]].HttpStatus); };
             else if (key == "record") cmp = delegate(int a, int b) { RecIndex x = store.Index[view[a]], y = store.Index[view[b]]; int c = x.FileId.CompareTo(y.FileId); return c != 0 ? c : x.RecordNo.CompareTo(y.RecordNo); };
             else if (key == "state") cmp = delegate(int a, int b) { return store.Index[view[a]].Disposition.CompareTo(store.Index[view[b]].Disposition); };
+            else if (key == "dup") cmp = delegate(int a, int b) { return store.Index[view[a]].DupKind.CompareTo(store.Index[view[b]].DupKind); };
+            else if (key == "reason") cmp = delegate(int a, int b) { return store.Index[view[a]].ExcludeRule.CompareTo(store.Index[view[b]].ExcludeRule); };
+            else if (key == "stream") cmp = delegate(int a, int b) { return string.CompareOrdinal(store.Sources[store.Index[view[a]].SourceId].Stream, store.Sources[store.Index[view[b]].SourceId].Stream); };
+            else if (key == "group") cmp = delegate(int a, int b) { return string.CompareOrdinal(store.Sources[store.Index[view[a]].SourceId].Group, store.Sources[store.Index[view[b]].SourceId].Group); };
+            else if (key == "container") cmp = delegate(int a, int b) { return string.CompareOrdinal(store.Sources[store.Index[view[a]].SourceId].Container, store.Sources[store.Index[view[b]].SourceId].Container); };
+            else if (key == "task") cmp = delegate(int a, int b) { return string.CompareOrdinal(store.Sources[store.Index[view[a]].SourceId].Task, store.Sources[store.Index[view[b]].SourceId].Task); };
+            else if (key == "thread") cmp = delegate(int a, int b) { return string.CompareOrdinal(store.Threads[store.Index[view[a]].ThreadId], store.Threads[store.Index[view[b]].ThreadId]); };
+            else if (key == "file") cmp = delegate(int a, int b) { return string.CompareOrdinal(store.Files[store.Index[view[a]].FileId].Name, store.Files[store.Index[view[b]].FileId].Name); };
             else
             {
-                // 文字列の列は、先頭 200 文字を取り出して比較する。
+                // 本文・識別子の列は先頭 200 文字を取り出して比較する。
                 string[] keys = new string[n];
+                int idIndex = -1;
+                bool isId = key.StartsWith("id:", StringComparison.Ordinal) && int.TryParse(key.Substring(3), out idIndex);
                 if (progress != null) progress.Begin("並べ替え", n);
                 using (LogStore.Reader rd = store.OpenReader())
                 {
+                    LogRecord rec = new LogRecord();
                     for (int i = 0; i < n; i++)
                     {
                         if ((i & 4095) == 0 && progress != null) { progress.ThrowIfCancelled(); progress.Report(i); }
-                        LogRecord r = rd.Read(view[i]);
                         string s;
-                        switch (key)
+                        if (isId)
                         {
-                            case "message": s = r.Message; break;
-                            case "stream": s = r.Source.Stream; break;
-                            case "group": s = r.Source.Group; break;
-                            case "container": s = r.Source.Container; break;
-                            case "task": s = r.Source.Task; break;
-                            case "thread": s = r.Thread; break;
-                            case "file": s = r.File.Name; break;
-                            case "timeText": s = r.TimestampText; break;
-                            case "dup": s = r.Index.DupKind.ToString(CultureInfo.InvariantCulture); break;
-                            case "reason": s = r.Index.ExcludeRule.ToString("00000", CultureInfo.InvariantCulture); break;
-                            default: int k; s = key.StartsWith("id:", StringComparison.Ordinal) && int.TryParse(key.Substring(3), out k) && k < r.Ids.Length ? r.Ids[k] : ""; break;
+                            RecIndex ix = store.Index[view[i]];
+                            if ((ix.Flags & RecFlags.HasIds) == 0) s = "";
+                            else { string[] ids = rd.ReadIds(view[i]); s = idIndex >= 0 && idIndex < ids.Length ? ids[idIndex] : ""; }
+                        }
+                        else
+                        {
+                            rd.ReadInto(view[i], rec, false, false);
+                            s = key == "message" ? rec.Message : (key == "timeText" ? rec.TimestampText : "");
                         }
                         keys[i] = Cwl.Text.Left(s ?? "", 200);
                     }

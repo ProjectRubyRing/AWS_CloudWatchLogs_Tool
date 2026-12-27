@@ -9,6 +9,10 @@
   測定する件数の一覧。
 .PARAMETER ExcelUpTo
   この件数以下の場合だけ、Excel 出力も測定する。
+.PARAMETER WorkDirectory
+  測定データの保存先。実行ごとにこの下に専用のフォルダーを作成する。
+.PARAMETER KeepData
+  測定後も生成した CSV と出力ファイルを残す。
 .EXAMPLE
   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests\Performance\Measure-Performance.ps1 -Records 10000,100000
 #>
@@ -19,8 +23,13 @@ if ($env:CWL_TEST_UTF8) { [Console]::OutputEncoding = [Text.Encoding]::UTF8 }
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Import-Module (Join-Path $root 'src\ConfigManager.psm1')
 Add-Type -Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'Tools\LogGenerator.cs')
-if (-not $WorkDirectory) { $WorkDirectory = Join-Path ([IO.Path]::GetTempPath()) ('cwlperf_' + [Guid]::NewGuid().ToString('N').Substring(0, 8)) }
-[void](New-Item -ItemType Directory -Path $WorkDirectory -Force)
+$counts = @($Records | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | ForEach-Object { [int]$_ })
+if (-not $counts.Count -or @($counts | Where-Object { $_ -le 0 }).Count) { throw 'Records には 1 以上の件数を指定してください。' }
+# 既存の perf_*.csv や out_* を上書き・削除しないよう、毎回空のフォルダーで測定する。
+if (-not $WorkDirectory) { $WorkDirectory = [IO.Path]::GetTempPath() }
+$parent = (New-Item -ItemType Directory -Path $WorkDirectory -Force).FullName
+$WorkDirectory = (New-Item -ItemType Directory -Path (Join-Path $parent ('cwlperf_' + [Guid]::NewGuid().ToString('N')))).FullName
+if ($KeepData) { [Console]::Out.WriteLine("測定データの保存先: $WorkDirectory") }
 $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
 function New-PerfData {
@@ -34,7 +43,14 @@ function New-PerfData {
             $g = [CwlTest.LogGenerator]::Write($tmp, $n, $start.AddSeconds($part * $slice), $slice * $n / [Math]::Min([int]100000, $Count), 100 + $part, ($part % 3 -eq 1 -or $Count -le 100000), 'insights', $false, 1.0); $errors += $g.Error; $warn += $g.Warn
             $r = [IO.File]::OpenRead($tmp)
             # 2 つ目以降は見出し行を除く。生成したファイルは末尾に改行がないため、間に改行を補う。
-            try { if ($part -gt 0) { while ($r.ReadByte() -ne 10) { }; $w.WriteByte(10) }; $r.CopyTo($w, 1MB) } finally { $r.Dispose() }
+            try {
+                if ($part -gt 0) {
+                    do { $b = $r.ReadByte() } while ($b -ge 0 -and $b -ne 10)
+                    if ($b -lt 0) { throw "測定用 CSV の見出し行の末尾が見つかりません: $tmp" }
+                    $w.WriteByte(10)
+                }
+                $r.CopyTo($w, 1MB)
+            } finally { $r.Dispose() }
             [IO.File]::Delete($tmp); $part++
         }
     }
@@ -55,13 +71,19 @@ function Measure-Cli {
     return @{ Seconds = $seconds; PeakMB = $peak / 1MB; Manifest = (Read-CwlJson $m[$m.Count - 1].FullName); Xlsx = $files }
 }
 
-$cs = Get-CimInstance Win32_ComputerSystem; $cpu = @(Get-CimInstance Win32_Processor)[0]; $os = Get-CimInstance Win32_OperatingSystem
-$envText = "$($cpu.Name.Trim()) ($($cs.NumberOfLogicalProcessors) スレッド) / メモリ $([Math]::Round($cs.TotalPhysicalMemory / 1GB)) GB (開始時の空き $([Math]::Round($os.FreePhysicalMemory / 1MB, 1)) GB) / $($os.Caption) $($os.Version) / PowerShell 5.1"
+try {
+    $cs = Get-CimInstance Win32_ComputerSystem; $cpu = @(Get-CimInstance Win32_Processor)[0]; $os = Get-CimInstance Win32_OperatingSystem
+    $envText = "$($cpu.Name.Trim()) ($($cs.NumberOfLogicalProcessors) スレッド) / メモリ $([Math]::Round($cs.TotalPhysicalMemory / 1GB)) GB (開始時の空き $([Math]::Round($os.FreePhysicalMemory / 1MB, 1)) GB) / $($os.Caption) $($os.Version) / PowerShell 5.1"
+}
+catch [Microsoft.Management.Infrastructure.CimException], [System.Management.Automation.CommandNotFoundException] {
+    Write-Warning "機種とメモリの情報を取得できないため、取得できた環境情報だけを記録します。$($_.Exception.Message)"
+    $envText = "$([Environment]::ProcessorCount) スレッド / $([Environment]::OSVersion.VersionString) / PowerShell 5.1"
+}
 [Console]::Out.WriteLine("環境: $envText")
 # 正規表現による検索と除外を行う、実際の利用に近い条件で測定する。
 $condition = @('-SearchPattern', '"ERROR|Exception|Timeout"', '-Regex', '-ExcludePattern', '"HealthCheck"')
 $result = New-Object 'System.Collections.Generic.List[object]'
-foreach ($count in @($Records | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | ForEach-Object { [int]$_ })) {
+foreach ($count in $counts) {
     $csv = Join-Path $WorkDirectory "perf_$count.csv"
     $sw = [Diagnostics.Stopwatch]::StartNew(); $known = New-PerfData $csv $count; $gen = $sw.Elapsed.TotalSeconds
     $size = (Get-Item -LiteralPath $csv).Length

@@ -43,12 +43,21 @@ function Get-CwlTempDirectory {
 }
 
 function Clear-CwlTempDirectory {
-    <# 過去の異常終了で残った一時ファイルを消す。使用中のファイルは削除できないため残る。 #>
+    <# 過去の異常終了で残った一時ファイルや古いキャッシュを消す。使用中のファイルは削除できないため残る。 #>
     param([Parameter(Mandatory)]$Config)
     $dir = Get-CwlTempDirectory $Config
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return }
     foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'cwl_*.tmp' -File -ErrorAction SilentlyContinue)) {
         if ($f.LastWriteTime -lt (Get-Date).AddDays(-1)) { try { [IO.File]::Delete($f.FullName) } catch { Write-Verbose "一時ファイルを削除できません: $($f.Name)" } }
+    }
+    $cache = Join-Path $dir 'cache'
+    if (Test-Path -LiteralPath $cache -PathType Container) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $cache -Filter 'CwlCore_*.tmp.dll' -File -ErrorAction SilentlyContinue)) {
+            if ($f.LastWriteTime -lt (Get-Date).AddDays(-1)) { try { [IO.File]::Delete($f.FullName) } catch { Write-Verbose "キャッシュ一時ファイルを削除できません: $($f.Name)" } }
+        }
+        foreach ($f in @(Get-ChildItem -LiteralPath $cache -Filter 'CwlCore_*.dll' -File -ErrorAction SilentlyContinue)) {
+            if ($f.LastWriteTime -lt (Get-Date).AddDays(-30)) { try { [IO.File]::Delete($f.FullName) } catch { Write-Verbose "古いキャッシュを削除できません: $($f.Name)" } }
+        }
     }
 }
 
@@ -178,6 +187,9 @@ function New-CwlSearchExpression {
     $list = New-Object 'System.Collections.Generic.List[Cwl.SearchCondition]'
     if (-not [string]::IsNullOrEmpty([string]$s.pattern)) {
         $c = New-Object Cwl.SearchCondition
+        if (-not [string]::IsNullOrWhiteSpace($s.field) -and -not (Test-CwlField $s.field $columns $Session.Rules)) {
+            throw (New-Object Cwl.CwlException 'SEARCH', "検索条件の対象列「$($s.field)」が見つかりません。")
+        }
         $c.Field = [string]$s.field; $c.Value = [string]$s.pattern; $c.CaseSensitive = [bool]$s.caseSensitive; $c.Multiline = [bool]$s.multiline; $c.Singleline = [bool]$s.singleline
         if ($s.regex) { $c.Mode = [Cwl.MatchMode]::Regex }
         $list.Add($c)
@@ -227,6 +239,7 @@ function New-CwlFilterSpec {
     if ($null -ne $f.StartUtc -and $null -ne $f.EndUtc -and $f.StartUtc -gt $f.EndUtc) { throw (New-Object Cwl.CwlException 'TIME', "開始日時が終了日時より後になっています ($($c.time.start) ～ $($c.time.end))。") }
     # 日付だけの終了指定は「その日の最後の瞬間」に変換済みのため、常に端を含める。
     $f.EndInclusive = [bool]$c.time.endInclusive -or ([string]$c.time.end).Trim() -match '^(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{8}|\d{4}年\d{1,2}月\d{1,2}日)$'
+    $f.TimeOfDayEndInclusive = [bool]$c.time.endInclusive
     if ($c.time.timeOfDayStart) { $f.TimeOfDayStart = [long](ConvertTo-CwlTimeOfDay $c.time.timeOfDayStart '開始時刻') }
     if ($c.time.timeOfDayEnd) { $f.TimeOfDayEnd = [long](ConvertTo-CwlTimeOfDay $c.time.timeOfDayEnd '終了時刻') }
     $f.IncludeUnknownTime = [bool]$c.time.includeUnknown
@@ -256,16 +269,24 @@ function Test-CwlConditions {
     <# 検索・日時・除外・分析の指定に誤りがないかを、読み込みの前に確認する。誤りがあれば例外を投げる。 #>
     param([Parameter(Mandatory)]$Session)
     if ($null -eq $Session.Rules) { $Session.Rules = New-CwlRuleSet $Session.Config }
-    $spec = New-CwlFilterSpec $Session
-    [Cwl.FilterEngine]::CheckRules($spec.Excludes, (Get-CwlSessionColumns $Session), $Session.Rules)
-    [void](New-CwlAnalysisOptions $Session)
-    $Session.Warnings.Clear()
+    $before = $Session.Warnings.Count
+    try {
+        $spec = New-CwlFilterSpec $Session
+        [Cwl.FilterEngine]::CheckRules($spec.Excludes, (Get-CwlSessionColumns $Session), $Session.Rules)
+        [void](New-CwlAnalysisOptions $Session)
+    }
+    finally {
+        if ($Session.Warnings.Count -gt $before) { $Session.Warnings.RemoveRange($before, $Session.Warnings.Count - $before) }
+    }
 }
 
 function Invoke-CwlFilter {
     param([Parameter(Mandatory)]$Session)
+    $Session.Warnings.Clear()
     $spec = New-CwlFilterSpec $Session
     $Session.Analysis = $null
+    # マスキングで照合した条件は直前の検索結果に依存する。
+    $Session.Masker = $null
     $Session.Filter = [Cwl.FilterEngine]::Run($Session.Load, $spec, $Session.Progress)
     $Session.FilterSeconds = $Session.Filter.Seconds
     if (-not $Session.Filter.IsConsistent) { throw '内部エラー: 件数の整合性検査に失敗しました。' }
@@ -275,7 +296,7 @@ function New-CwlAnalysisOptions {
     param([Parameter(Mandatory)]$Session)
     $c = $Session.Config
     $o = New-Object Cwl.AnalysisOptions
-    $o.Target = [string]$c.analysis.target
+    $o.Target = ([string]$c.analysis.target).ToLowerInvariant()
     $o.DisplayZone = $Session.DisplayZone
     $o.IntervalTicks = [long]([double]$c.analysis.intervalSeconds * [TimeSpan]::TicksPerSecond)
     $o.MaxBuckets = [int]$c.analysis.maxBuckets
@@ -284,6 +305,7 @@ function New-CwlAnalysisOptions {
     $o.ContinuationGapSeconds = [double]$c.analysis.continuationGapSeconds
     $o.SlowRecords = [int]$c.analysis.slowRecords
     if ($c.analysis.percentileMethod -eq 'nearestRank') { $o.Percentile = [Cwl.PercentileMethod]::NearestRank }
+    $o.RegexTimeoutMs = [int]$c.search.regexTimeoutMs
     $o.Normalization = New-CwlNormalizationRules
     foreach ($r in (Get-CwlContainerRoles)) { $o.ContainerRoles.Add($r) }
     $o.MovingWindow = [int]$c.anomaly.movingWindow; $o.MovingRatio = [double]$c.anomaly.movingRatio; $o.ZScore = [double]$c.anomaly.zScore; $o.IqrFactor = [double]$c.anomaly.iqrFactor
@@ -324,19 +346,22 @@ function Get-CwlSessionWarnings {
     foreach ($x in $Session.Warnings) { $w.Add($x) }
     $load = $Session.Load
     if ($null -eq $load) { return , $w.ToArray() }
-    if ($load.WithoutZone -gt 0 -and $Session.InputZoneAssumed) {
-        $w.Add("日時にタイムゾーン情報のないレコードが $($load.WithoutZone.ToString('#,##0')) 件あります。入力タイムゾーンが指定されていないため、UTC と仮定しました。実際の時刻と異なる場合は、入力タイムゾーンを指定して再実行してください。")
+    [long]$assumed = 0
+    foreach ($file in $load.Store.Files) { if ($file.Spec.InputTimeZoneAssumed) { $assumed += $file.TimestampWithoutZone } }
+    if ($assumed -gt 0) {
+        $w.Add("タイムゾーンの記載がない $($assumed.ToString('#,##0')) 件は、入力タイムゾーンの指定がないため UTC と仮定しました。実際の時刻と異なる場合は、入力タイムゾーンを指定して再実行してください。")
     }
     foreach ($f in $load.Store.Files) {
         if ($f.FatalError) { $w.Add("$($f.Name): $($f.FatalError)") }
         foreach ($x in $f.Warnings) { $w.Add("$($f.Name): $x") }
     }
-    if ($load.ErrorRecords -gt 0) { $w.Add("解析できなかったレコードが $($load.ErrorRecords.ToString('#,##0')) 件あります (分析対象外。原文は解析エラーの一覧に記録)。") }
+    if ($load.ErrorRecords -gt 0) { $w.Add("解析できなかったレコードが $($load.ErrorRecords.ToString('#,##0')) 件あります (分析対象外。原文は解析エラー一覧「15_解析エラー」に記録)。") }
     if ($load.TimestampFailures -gt 0) { $w.Add("日時を解析できなかったレコードが $($load.TimestampFailures.ToString('#,##0')) 件あります (時系列分析の対象外)。") }
     if ($load.RegexTimeouts -gt 0) { $w.Add("ログの解釈中に正規表現の制限時間を超えた照合が $($load.RegexTimeouts.ToString('#,##0')) 回ありました (該当の判定は「不一致」として扱いました)。") }
     if ($null -ne $Session.Filter -and $Session.Filter.RegexTimeouts -gt 0) { $w.Add("検索・除外の正規表現が制限時間を超えたレコードが $($Session.Filter.RegexTimeouts.ToString('#,##0')) 件あります (該当の条件は「不一致」として扱いました)。") }
     $a = $Session.Analysis
     if ($null -ne $a) {
+        if ($a.RegexTimeouts -gt 0) { $w.Add("エラーの分類中に正規表現の照合が $($a.RegexTimeouts.ToString('#,##0')) 回タイムアウトしました。一部のメッセージは正規化が不完全なため、同じ種類のエラーが別々に集計されている可能性があります。") }
         if ($a.UnclassifiedErrors -gt 0) { $w.Add("エラーの種類が $($a.ErrorKinds.ToString('#,##0')) 種類を超えたため、$($a.UnclassifiedErrors.ToString('#,##0')) 件は個別に分類していません。正規化の規則 (config/normalization-rules.json) の追加を検討してください。") }
         if ($null -ne $a.Series -and $a.Series.Coarsened) { $w.Add("指定した集計間隔では区間数が上限を超えるため、$($a.Series.IntervalLabel) に変更しました。") }
         foreach ($m in $a.Metrics) { if ($m.UnitAssumed -gt 0) { $w.Add("「$($m.Rule.Name)」の $($m.UnitAssumed.ToString('#,##0')) 件は単位の記載がないため、$($m.Rule.DefaultUnit) と仮定しました。") } }

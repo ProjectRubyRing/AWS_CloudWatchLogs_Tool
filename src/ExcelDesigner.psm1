@@ -16,6 +16,7 @@ $script:Xl = @{
 if (-not ('CwlNative.Window' -as [type])) {
     Add-Type -Namespace CwlNative -Name Window -MemberDefinition @'
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+[DllImport("advapi32.dll")] public static extern bool IsTokenRestricted(IntPtr token);
 '@
 }
 
@@ -41,6 +42,35 @@ function Get-CwlAddress {
     return $a
 }
 
+function Test-CwlRestrictedToken {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { return [CwlNative.Window]::IsTokenRestricted($identity.Token) }
+    finally { $identity.Dispose() }
+}
+
+function New-CwlExcelStartException {
+    # メッセージの言語や PowerShell のラッパーに依存せず、COM が返した HRESULT で対処を分ける。
+    param([Exception]$Cause, [bool]$Restricted)
+    $base = $Cause.GetBaseException()
+    $hr = $base.HResult.ToString('X8')
+    $message = switch ($hr) {
+        '80080005' {
+            if ($Restricted -or -not [Environment]::UserInteractive) {
+                'Excel の自動操作を開始できませんでした。現在の実行環境には制限があります。Windows にサインインした通常のデスクトップで「.\Start-CLI.bat -CheckExcel」を実行し、結果を比較してください。'
+            }
+            else {
+                'Excel の自動操作を開始できませんでした。Excel を単独で起動し、初回設定や確認画面が残っていないか確認してください。作業中のブックを保存して Excel を閉じ、「.\Start-CLI.bat -CheckExcel」で再確認してください。'
+            }
+        }
+        '80040154' { 'Excel の自動操作に必要な COM クラスが登録されていません。デスクトップ版 Excel のインストール状態を確認してください。' }
+        '80070005' { 'Excel の自動操作が拒否されました。実行環境で Office の自動操作が許可されているか確認してください。' }
+        default { "Excel を起動できませんでした。$($base.Message)" }
+    }
+    return [Cwl.CwlException]::new('EXCEL_START', "$message (0x$hr) 詳しくは docs\Troubleshooting.md の「Excel の起動診断」を参照してください。", $Cause)
+}
+
+$script:ActiveContext = $null
+
 function Start-CwlExcel {
     <#
       Excel を専用のプロセスとして起動し、出力処理で共有する状態を返す。
@@ -52,7 +82,8 @@ function Start-CwlExcel {
     $ctx = [pscustomobject]@{
         App = $null; Workbook = $null; ProcessId = 0; ProcessStart = $null; Culture = [Threading.Thread]::CurrentThread.CurrentCulture
         Design = $Design; Color = @{}; Sheets = (New-Object 'System.Collections.Generic.List[string]'); TableNo = 0; PrinterAvailable = $true; ThemeApplied = $false
-        Template = '~template'; HeaderText = $HeaderText; FooterText = $FooterText
+        Template = '~template'; HeaderText = $HeaderText; FooterText = $FooterText; PrintDeferred = $false
+        CreatedStyles = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal))
         SectionRows = (New-Object 'System.Collections.Generic.List[int]')
         ChartSheet = $null; ChartColumn = 2; Warnings = (New-Object 'System.Collections.Generic.List[string]'); ChartCount = 0
     }
@@ -61,7 +92,7 @@ function Start-CwlExcel {
     [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
     try {
         try { $app = New-Object -ComObject Excel.Application -ErrorAction Stop }
-        catch { throw (New-Object Cwl.CwlException 'EXCEL_START', "Excel を起動できません。デスクトップ版 Microsoft Excel がインストールされ、ライセンス認証が済んでいるか確認してください。詳細: $($_.Exception.Message)") }
+        catch { throw (New-CwlExcelStartException $_.Exception (Test-CwlRestrictedToken)) }
         $ctx.App = $app
         [uint32]$procId = 0
         [void][CwlNative.Window]::GetWindowThreadProcessId([IntPtr]$app.Hwnd, [ref]$procId)
@@ -80,12 +111,119 @@ function Start-CwlExcel {
     return $ctx
 }
 
+function Test-CwlExcelStartup {
+    <# 出力と同じ COM 起動・ブック初期化・終了処理を、入力 CSV や保存先に依存せずに確認する。 #>
+    param([switch]$Quiet)
+    if (-not $Quiet) {
+        $bits = if ([Environment]::Is64BitProcess) { 64 } else { 32 }
+        $registered = if ($null -ne [Type]::GetTypeFromProgID('Excel.Application')) { 'あり' } else { 'なし' }
+        $restricted = if (Test-CwlRestrictedToken) { 'あり' } else { 'なし' }
+        [Console]::Out.WriteLine("PowerShell $($PSVersionTable.PSVersion) ($bits ビット) / Excel の COM 登録 $registered / 実行トークンの制限 $restricted")
+        [Console]::Out.WriteLine('Excel の起動とブックの作成を確認しています。応答がない場合は Windows のタイムアウトまで待ちます。')
+    }
+    $ctx = Start-CwlExcel (Get-CwlExcelDesign)
+    try {
+        $version = [string]$ctx.App.Version
+        # プリンター未設定など、起動時の注意事項は終了処理の失敗と区別する。
+        $beforeStop = $ctx.Warnings.Count
+        if (-not $Quiet) { foreach ($warning in $ctx.Warnings) { [Console]::Out.WriteLine("注意: $warning") } }
+    }
+    finally { Stop-CwlExcel $ctx }
+    if ($ctx.Warnings.Count -gt $beforeStop) { throw [Cwl.CwlException]::new('EXCEL_STOP', ($ctx.Warnings[$beforeStop..($ctx.Warnings.Count - 1)] -join ' ')) }
+    if (-not $Quiet) { [Console]::Out.WriteLine("Excel $version の起動、ブックの作成と終了を確認しました。ファイルは保存していません。") }
+}
+
+function Use-CwlStyle {
+    <# 名前付きスタイルを初回使用時だけブックに作成する (続きのブックや部分出力で不要な COM 呼び出しを避ける)。 #>
+    param($Context, [Parameter(Mandatory)][string]$Name)
+    if ($Name -eq 'Cwl_num3') { $Name = 'Cwl_num' }
+    elseif ($Name -eq 'Cwl_num3_top') { $Name = 'Cwl_num_top' }
+    if ($Context.CreatedStyles.Contains($Name)) { return $Name }
+    $wb = $Context.Workbook; $d = $Context.Design; $col = $Context.Color; $x = $script:Xl; $z = $d.sizes
+    if ($Name.StartsWith('Cwl_', [StringComparison]::Ordinal)) {
+        $top = $Name.EndsWith('_top', [StringComparison]::Ordinal)
+        $kind = if ($top) { $Name.Substring(4, $Name.Length - 8) } else { $Name.Substring(4) }
+        $spec = switch ($kind) {
+            'text'    { @('@', $x.Left) }
+            'center'  { @('@', $x.Center) }
+            'wrap'    { @('@', $x.Left, 1) }
+            'int'     { @('#,##0_ ', $x.Right) }
+            'id'      { @('0_ ', $x.Right) }
+            'num'     { @('#,##0.00_ ', $x.Right) }
+            'num1'    { @('#,##0.0_ ', $x.Right) }
+            'pct'     { @('0.0%_ ', $x.Right) }
+            'date'    { @('yyyy/mm/dd hh:mm:ss.000', $x.Center) }
+            'datesec' { @('yyyy/mm/dd hh:mm:ss', $x.Center) }
+            default   { throw "内部エラー: 未定義の表スタイルです ($Name)。" }
+        }
+        $s = $wb.Styles.Add($Name)
+        $s.IncludeFont = $false; $s.IncludeBorder = $false; $s.IncludePatterns = $false; $s.IncludeProtection = $false
+        $s.NumberFormat = $spec[0]; $s.HorizontalAlignment = $spec[1]
+        if ($kind -in 'text', 'wrap') { $s.IndentLevel = 1 }
+        if ($top) { $s.VerticalAlignment = $x.Top }
+        if ($spec.Count -gt 2) { $s.WrapText = $true }
+    }
+    else {
+        $part = $Name.Substring(3)
+        $v = switch ($part) {
+            'Title'       { @($z.title, 1, 'headerText', 'title', $x.Left, 0, 0, '@') }
+            'Sub'         { @(9, 0, 'text', '', $x.Left, 0, 0, '@') }
+            'Note'        { @($z.note, 0, 'muted', '', $x.Left, 0, 0, '@') }
+            'NoteLine'    { @($z.note, 0, 'muted', '', $x.Left, 0, 1, '@') }
+            'Section'     { @($z.section, 1, 'strong', 'subHeader', $x.Left, 0, 0, '@') }
+            'Para'        { @($z.body, 0, 'text', '', $x.Left, 1, 0, '@') }
+            'Notice'      { @($z.body, 0, 'text', 'stripe', $x.Left, 1, 1, '@') }
+            'Label'       { @($z.body, 0, 'strong', 'stripe', $x.Left, 1, 1, '@') }
+            'Fact'        { @($z.body, 0, 'text', '', $x.Left, 1, 1, '@') }
+            'FactNumber'  { @($z.body, 0, 'text', '', $x.Right, 0, 1, '#,##0') }
+            'FactPercent' { @($z.body, 0, 'text', '', $x.Right, 0, 1, '0.00%') }
+            'FactMuted'   { @($z.body, 0, 'muted', '', $x.Left, 0, 1, '@') }
+            'Check'       { @($z.body, 1, 'strong', '', $x.Right, 0, 1, '') }
+            'KpiLabel'    { @($z.body, 1, 'muted', 'stripe', $x.Center, 0, 0, '@') }
+            'KpiValue'    { @($z.kpiValue, 1, 'strong', 'stripe', $x.Center, 0, 0, '#,##0') }
+            'KpiRate'     { @($z.kpiValue, 1, 'strong', 'stripe', $x.Center, 0, 0, '0.00%') }
+            'KpiText'     { @($z.kpiValue, 1, 'strong', 'stripe', $x.Center, 0, 0, '@') }
+            'KpiNote'     { @($z.note, 0, 'muted', 'stripe', $x.Center, 0, 0, '@') }
+            'Cover'       { @(24, 1, 'strong', '', $x.Left, 0, 0, '@') }
+            'CoverSub'    { @(11, 0, 'muted', '', $x.Left, 0, 0, '@') }
+            'CoverMark'   { @(11, 1, 'strong', '', $x.Right, 0, 0, '@') }
+            'CoverLabel'  { @($z.body, 0, 'muted', '', $x.Left, 0, 1, '@') }
+            'CoverFact'   { @(10, 0, 'text', '', $x.Left, 0, 1, '@') }
+            'Head'        { @($z.body, 1, 'headerText', 'header', $x.Center, 0, 0, '@') }
+            'Link'        { @($z.body, 0, 'text', '', $x.Left, 0, 0, '@') }
+            'Muted'       { @($z.body, 0, 'muted', '', $x.Left, 0, 0, '@') }
+            default       { throw "内部エラー: 未定義のスタイルです ($Name)。" }
+        }
+        $s = $wb.Styles.Add($Name)
+        if ([double]$v[0] -ne [double]$z.body) { $s.Font.Size = [double]$v[0] }
+        if ($v[1]) { $s.Font.Bold = $true }
+        if ($v[2] -ne 'text') { $s.Font.Color = $col[$v[2]] }
+        if ($v[3]) { $s.Interior.Color = $col[$v[3]] }
+        $s.HorizontalAlignment = $v[4]
+        if ($v[5]) { $s.WrapText = $true }
+        if ($v[6]) { $b = $s.Borders.Item($x.Bottom); $b.LineStyle = $x.Continuous; $b.Weight = $x.Thin; $b.Color = $col.border }
+        if ($v[7]) { $s.NumberFormat = $v[7] }
+        if ($part -eq 'Link') { $s.Font.Underline = 2 }
+        if ($part -in 'KpiLabel', 'KpiValue', 'KpiRate', 'KpiText', 'KpiNote') {
+            foreach ($e in -4131, -4152) { $b = $s.Borders.Item($e); $b.LineStyle = $x.Continuous; $b.Weight = 4; $b.Color = $col.background }
+            if ($part -eq 'KpiLabel') { $b = $s.Borders.Item($x.Top); $b.LineStyle = $x.Continuous; $b.Weight = -4138; $b.Color = $col.header }
+        }
+    }
+    [void]$Context.CreatedStyles.Add($Name)
+    return $Name
+}
+
 function Initialize-CwlWorkbook {
     <#
-      標準フォント、表スタイル、名前付きスタイルを定義する。
-      Excel への 1 回の呼び出しは 1～2 ミリ秒かかるため、セルごとに書式を設定せず、定義済みのスタイルをまとめて適用する。
+      標準フォント、表スタイル、ひな形シートを定義する。
+      名前付きスタイルは初回使用時 (Use-CwlStyle) に作成し、起動時・続きのブック作成時の COM 呼び出しを抑える。
     #>
     param($Context)
+    $script:ActiveContext = $Context
+    if (-not $Context.PSObject.Properties['CreatedStyles']) { Add-Member -InputObject $Context -NotePropertyName CreatedStyles -NotePropertyValue (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)) }
+    if (-not $Context.PSObject.Properties['PrintDeferred']) { Add-Member -InputObject $Context -NotePropertyName PrintDeferred -NotePropertyValue $false }
+    $Context.CreatedStyles.Clear()
+    $Context.PrintDeferred = $false
     $wb = $Context.Workbook; $d = $Context.Design; $col = $Context.Color; $x = $script:Xl
     [void][Cwl.FontMetrics]::Apply($d.font, [single]$d.sizes.body)
     $normal = $wb.Styles.Item('Normal')
@@ -113,50 +251,6 @@ function Initialize-CwlWorkbook {
     $head = $style.TableStyleElements.Item(1)
     $head.Interior.Color = $col.header; $head.Font.Color = $col.headerText; $head.Font.Bold = $true
     $style.TableStyleElements.Item(6).Interior.Color = $col.stripe
-
-    # 表の本体用。塗りと罫線は表スタイルに任せるため、表示形式と配置だけを持たせる。
-    $kinds = [ordered]@{
-        text = @('@', $x.Left); center = @('@', $x.Center); wrap = @('@', $x.Left, 1); int = @('#,##0_ ', $x.Right); id = @('0_ ', $x.Right); num = @('#,##0.00_ ', $x.Right); num1 = @('#,##0.0_ ', $x.Right)
-        num3 = @('#,##0.00_ ', $x.Right); pct = @('0.0%_ ', $x.Right); date = @('yyyy/mm/dd hh:mm:ss.000', $x.Center); datesec = @('yyyy/mm/dd hh:mm:ss', $x.Center)
-    }
-    foreach ($k in $kinds.Keys) {
-        foreach ($top in 0, 1) {
-            $s = $wb.Styles.Add("Cwl_$k$(if ($top) { '_top' })")
-            $s.IncludeFont = $false; $s.IncludeBorder = $false; $s.IncludePatterns = $false; $s.IncludeProtection = $false
-            $s.NumberFormat = $kinds[$k][0]; $s.HorizontalAlignment = $kinds[$k][1]
-            if ($k -in 'text', 'wrap') { $s.IndentLevel = 1 }
-            if ($top) { $s.VerticalAlignment = $x.Top }
-            if ($kinds[$k].Count -gt 2) { $s.WrapText = $true }
-        }
-    }
-
-    # 表以外の部品用: 大きさ, 太字, 文字色, 塗り, 横位置, 折り返し, 下罫線, 表示形式
-    $z = $d.sizes
-    $parts = [ordered]@{
-        Title = @($z.title, 1, 'headerText', 'title', $x.Left, 0, 0, '@'); Sub = @(9, 0, 'text', '', $x.Left, 0, 0, '@'); Note = @($z.note, 0, 'muted', '', $x.Left, 0, 0, '@'); NoteLine = @($z.note, 0, 'muted', '', $x.Left, 0, 1, '@')
-        Section = @($z.section, 1, 'strong', 'subHeader', $x.Left, 0, 0, '@'); Para = @($z.body, 0, 'text', '', $x.Left, 1, 0, '@'); Notice = @($z.body, 0, 'text', 'stripe', $x.Left, 1, 1, '@')
-        Label = @($z.body, 0, 'strong', 'stripe', $x.Left, 1, 1, '@'); Fact = @($z.body, 0, 'text', '', $x.Left, 1, 1, '@'); FactNumber = @($z.body, 0, 'text', '', $x.Right, 0, 1, '#,##0'); FactPercent = @($z.body, 0, 'text', '', $x.Right, 0, 1, '0.00%')
-        FactMuted = @($z.body, 0, 'muted', '', $x.Left, 0, 1, '@'); Check = @($z.body, 1, 'strong', '', $x.Right, 0, 1, '')
-        KpiLabel = @($z.body, 1, 'muted', 'stripe', $x.Center, 0, 0, '@'); KpiValue = @($z.kpiValue, 1, 'strong', 'stripe', $x.Center, 0, 0, '#,##0'); KpiRate = @($z.kpiValue, 1, 'strong', 'stripe', $x.Center, 0, 0, '0.00%'); KpiText = @($z.kpiValue, 1, 'strong', 'stripe', $x.Center, 0, 0, '@'); KpiNote = @($z.note, 0, 'muted', 'stripe', $x.Center, 0, 0, '@')
-        Cover = @(24, 1, 'strong', '', $x.Left, 0, 0, '@'); CoverSub = @(11, 0, 'muted', '', $x.Left, 0, 0, '@'); CoverMark = @(11, 1, 'strong', '', $x.Right, 0, 0, '@'); CoverLabel = @($z.body, 0, 'muted', '', $x.Left, 0, 1, '@'); CoverFact = @(10, 0, 'text', '', $x.Left, 0, 1, '@')
-        Head = @($z.body, 1, 'headerText', 'header', $x.Center, 0, 0, '@'); Link = @($z.body, 0, 'text', '', $x.Left, 0, 0, '@'); Muted = @($z.body, 0, 'muted', '', $x.Left, 0, 0, '@')
-    }
-    foreach ($k in $parts.Keys) {
-        $v = $parts[$k]
-        $s = $wb.Styles.Add("Cwl$k")
-        if ([double]$v[0] -ne [double]$z.body) { $s.Font.Size = [double]$v[0] }
-        if ($v[1]) { $s.Font.Bold = $true }
-        if ($v[2] -ne 'text') { $s.Font.Color = $col[$v[2]] }
-        if ($v[3]) { $s.Interior.Color = $col[$v[3]] }
-        $s.HorizontalAlignment = $v[4]
-        if ($v[5]) { $s.WrapText = $true }
-        if ($v[6]) { $b = $s.Borders.Item($x.Bottom); $b.LineStyle = $x.Continuous; $b.Weight = $x.Thin; $b.Color = $col.border }
-        if ($v[7]) { $s.NumberFormat = $v[7] }
-    }
-    $s = $wb.Styles.Item('CwlLink'); $s.Font.Underline = 2
-    # KPI の枠どうしの間隔は、背景色の太線で表す。
-    foreach ($k in 'KpiLabel', 'KpiValue', 'KpiRate', 'KpiText', 'KpiNote') { $s = $wb.Styles.Item("Cwl$k"); foreach ($e in -4131, -4152) { $b = $s.Borders.Item($e); $b.LineStyle = $x.Continuous; $b.Weight = 4; $b.Color = $col.background } }
-    $b = $wb.Styles.Item('CwlKpiLabel').Borders.Item($x.Top); $b.LineStyle = $x.Continuous; $b.Weight = -4138; $b.Color = $col.header
 
     # 印刷設定は 1 枚あたり 1 秒近くかかるため、設定済みのひな形シートを複製して使う。
     $t = $wb.Worksheets.Item(1)
@@ -198,8 +292,12 @@ function Set-CwlPageSetup {
 }
 
 function Remove-CwlTemplate {
-    <# 保存の前に、ひな形シートを取り除く。 #>
+    <# 保存の前に、保留していた印刷設定を確定してひな形シートを取り除く。 #>
     param($Context)
+    if ($Context.PrintDeferred) {
+        try { $Context.App.PrintCommunication = $true } catch { Write-Verbose $_.Exception.Message }
+        $Context.PrintDeferred = $false
+    }
     $Context.App.DisplayAlerts = $false
     [void]$Context.Workbook.Worksheets.Item($Context.Template).Delete()
 }
@@ -212,6 +310,8 @@ function Stop-CwlExcel {
     #>
     param($Context)
     if ($null -eq $Context) { return }
+    if ([object]::ReferenceEquals($script:ActiveContext, $Context)) { $script:ActiveContext = $null }
+    if ($Context.PrintDeferred -and $null -ne $Context.App) { try { $Context.App.PrintCommunication = $true } catch { Write-Verbose $_.Exception.Message }; $Context.PrintDeferred = $false }
     $procId = $Context.ProcessId
     $started = $Context.ProcessStart
     if ($null -ne $Context.Workbook) { try { $Context.Workbook.Close($false) } catch { Write-Verbose "ブックを閉じる処理で例外: $($_.Exception.Message)" } }
@@ -242,7 +342,7 @@ function Set-CwlRange {
     <# 範囲に値 (単一の値または 2 次元配列) とスタイルをまとめて設定する。 #>
     param($Sheet, [string]$Address, $Value, [string]$Style = '')
     $r = $Sheet.Range($Address)
-    if ($Style) { [Cwl.ExcelCom]::Set($r, 'Style', "Cwl$Style") }
+    if ($Style) { [Cwl.ExcelCom]::Set($r, 'Style', (Use-CwlStyle $script:ActiveContext "Cwl$Style")) }
     if ($null -ne $Value) {
         if ($Value -is [string]) {
             # 日付や数値への自動変換を防ぐため、常に「'」を付けて文字列として書き込む。
@@ -319,7 +419,7 @@ function Add-CwlParagraphs {
     $last = $Row + $Texts.Count - 1
     $r = $Sheet.Range((Get-CwlAddress $Row 2 $last $LastColumn))
     [void]$r.Merge($true)
-    [Cwl.ExcelCom]::Set($r, 'Style', "Cwl$Style")
+    [Cwl.ExcelCom]::Set($r, 'Style', (Use-CwlStyle $Context "Cwl$Style"))
     Set-CwlRange $Sheet (Get-CwlAddress $Row 2 $last 2) $m
     Set-CwlHeights $Sheet $Row $h
     return $last + 1
@@ -342,7 +442,7 @@ function Add-CwlFacts {
     Set-CwlRange $Sheet (Get-CwlAddress $Row 2 $last 2) $labels 'Label'
     $r = $Sheet.Range((Get-CwlAddress $Row 3 $last $LastColumn))
     if ($LastColumn -gt 3) { [void]$r.Merge($true) }
-    [Cwl.ExcelCom]::Set($r, 'Style', 'CwlFact')
+    [Cwl.ExcelCom]::Set($r, 'Style', (Use-CwlStyle $Context 'CwlFact'))
     Set-CwlRange $Sheet (Get-CwlAddress $Row 3 $last 3) $values
     Set-CwlHeights $Sheet $Row $h
     return $last + 1
@@ -390,7 +490,7 @@ function Add-CwlTable {
         $kind = [string]$Columns[$c].Kind
         $e = $c
         while ($e + 1 -lt $n -and [string]$Columns[$e + 1].Kind -eq $kind) { $e++ }
-        [Cwl.ExcelCom]::Set($Sheet.Range((Get-CwlAddress $first ($Column + $c) $last ($Column + $e))), 'Style', "Cwl_$kind$suffix")
+        [Cwl.ExcelCom]::Set($Sheet.Range((Get-CwlAddress $first ($Column + $c) $last ($Column + $e))), 'Style', (Use-CwlStyle $Context "Cwl_$kind$suffix"))
         if ($kind -eq 'wrap') { for ($i = $c; $i -le $e; $i++) { $wrapIdx.Add($i) } }
         $c = $e + 1
     }
@@ -511,14 +611,25 @@ function Add-CwlChart {
     $ch.HasLegend = -not $NoLegend
     if (-not $NoLegend) { $ch.Legend.Position = $script:Xl.LegendBottom }
 
-    $font = $ch.ChartArea.Format.TextFrame2.TextRange.Font
-    if (-not $Context.ThemeApplied) { $font.Name = $Context.Design.font; try { $font.NameFarEast = $Context.Design.font } catch { Write-Verbose $_.Exception.Message } }
-    $font.Size = [double]$Context.Design.sizes.chartText
-    $ct.Font.Bold = $false
-    $ct.Font.Size = [double]$Context.Design.sizes.note
-    $head = $ct.Characters(1, $Title.Length).Font
-    $head.Size = [double]$Context.Design.sizes.chartTitle
-    $head.Bold = $true
+    if ($Context.ThemeApplied) {
+        $ch.ChartArea.Font.Size = [double]$Context.Design.sizes.chartText
+    }
+    else {
+        $font = $ch.ChartArea.Format.TextFrame2.TextRange.Font
+        $font.Name = $Context.Design.font; try { $font.NameFarEast = $Context.Design.font } catch { Write-Verbose $_.Exception.Message }
+        $font.Size = [double]$Context.Design.sizes.chartText
+    }
+    if ($Subtitle) {
+        $ct.Font.Bold = $false
+        $ct.Font.Size = [double]$Context.Design.sizes.note
+        $head = $ct.Characters(1, $Title.Length).Font
+        $head.Size = [double]$Context.Design.sizes.chartTitle
+        $head.Bold = $true
+    }
+    else {
+        $ct.Font.Size = [double]$Context.Design.sizes.chartTitle
+        $ct.Font.Bold = $true
+    }
     $ch.ChartArea.Format.Line.ForeColor.RGB = $Context.Color.border
 
     $cat = $ch.Axes($script:Xl.AxisCategory)
@@ -586,7 +697,11 @@ function Complete-CwlSheet {
     if ($TitleRowFrom -gt 0) { [void]$Sheet.Names.Add('Print_Titles', $quoted + '$' + $TitleRowFrom + ':$' + $TitleRowTo) }
     if (-not $Context.PrinterAvailable) { return }
     try {
-        if ($OnePage) { $Sheet.PageSetup.FitToPagesTall = 1; return }
+        if ($OnePage) {
+            if (-not $Context.PrintDeferred) { try { $Context.App.PrintCommunication = $false; $Context.PrintDeferred = $true } catch { Write-Verbose $_.Exception.Message } }
+            $Sheet.PageSetup.FitToPagesTall = 1
+            return
+        }
         if (-not $PageBreaks -or $Context.SectionRows.Count -lt 2) { return }
         # 「1 ページの幅に合わせる」設定では改ページの指定が無視されるため、同じ縮小率を倍率で指定する。
         # 印刷時の列幅は画面より数 % 広くなるため、余裕を見込む。
@@ -597,6 +712,7 @@ function Complete-CwlSheet {
         for ($i = 0; $i -lt $rows.Count; $i++) { $tops[$i] = [double]$Sheet.Rows.Item($rows[$i]).Top }
         $breaks = Get-CwlPageBreaks $tops $rows ([double]$Sheet.Rows.Item($LastRow + 1).Top) (500 / ($zoom / 100) * 0.97)
         if ($breaks.Count -eq 0) { return }
+        if (-not $Context.PrintDeferred) { try { $Context.App.PrintCommunication = $false; $Context.PrintDeferred = $true } catch { Write-Verbose $_.Exception.Message } }
         $Sheet.PageSetup.Zoom = $zoom
         foreach ($r in $breaks) { [void]$Sheet.HPageBreaks.Add($Sheet.Range("A$r")) }
     }
@@ -604,5 +720,5 @@ function Complete-CwlSheet {
     finally { $Sheet.DisplayPageBreaks = $false }
 }
 
-Export-ModuleMember -Function ConvertTo-CwlColor, ConvertTo-CwlColumnName, Get-CwlAddress, Start-CwlExcel, Stop-CwlExcel, Initialize-CwlWorkbook, Remove-CwlTemplate, Add-CwlSheet, Set-CwlRange, Set-CwlHeights, Add-CwlSection, Add-CwlParagraphs,
+Export-ModuleMember -Function ConvertTo-CwlColor, ConvertTo-CwlColumnName, Get-CwlAddress, Test-CwlExcelStartup, Start-CwlExcel, Stop-CwlExcel, Initialize-CwlWorkbook, Remove-CwlTemplate, Add-CwlSheet, Set-CwlRange, Set-CwlHeights, Add-CwlSection, Add-CwlParagraphs,
 Add-CwlFacts, Add-CwlNotice, Add-CwlTable, Add-CwlChartData, Add-CwlChart, Get-CwlPageBreaks, Complete-CwlSheet

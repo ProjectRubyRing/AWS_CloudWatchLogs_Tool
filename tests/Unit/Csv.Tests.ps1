@@ -41,6 +41,14 @@ Describe 'CSV パーサー' {
         Assert-Equal 2 $r.Count; Assert-Equal 'UnclosedQuote' $r[0].Status; Assert-Equal 3 $r[0].End; Assert-Equal @('2026-01-02', 'fine') $r[1].Fields
     }
     It '上限を超える巨大な項目を検出して復帰する' { $r = Read-Csv2 ("a,""" + ('x' * 5000) + "`nb,ok") -Max 2000; Assert-Equal 'TooLong' $r[0].Status; Assert-Equal @('b', 'ok') $r[$r.Count - 1].Fields }
+    It '上限を超える巨大な項目で、残りの文字を正常レコードとして漏らさない' {
+        $r = Read-Csv2 ("a,""" + ('x' * 5000) + "`nb,ok`nc,good") -Max 2000
+        Assert-Equal @('TooLong', 'Ok', 'Ok') @($r | ForEach-Object { $_.Status })
+        Assert-Equal @('b', 'ok') $r[1].Fields
+        Assert-Equal @('c', 'good') $r[2].Fields
+        Assert-Equal 2 $r[1].Line
+        Assert-Equal 3 $r[2].Line
+    }
     It 'バッファーの境目にある不正なレコードも、原文と行番号を正しく取り出す' {
         # 読み取りのバッファー (65,536 文字) をまたぐように、長さの異なる行の間へ不正なレコードを散らす。
         $sb = New-Object Text.StringBuilder; $want = New-Object 'System.Collections.Generic.List[string]'
@@ -81,6 +89,11 @@ Describe '文字コードの判定' {
     }
     It 'SHA-256 が標準の計算結果と一致する' { $p = Join-Path $dir 'late.csv'; Assert-Equal (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() ([Cwl.FileProbe]::Full($p, $null).Sha256) }
     It '改行コードを数える (UTF-16 を含む)' { $p = Write-TestFile (Join-Path $dir 'nl.csv') "a`r`nb`nc" ([Text.Encoding]::Unicode); $x = [Cwl.FileProbe]::Full($p, $null); Assert-Equal 1 $x.CrLf; Assert-Equal 1 $x.Lf; Assert-Match '混在' $x.NewlineLabel }
+    It 'UTF-16 BE の末尾文字の下位バイト 0x0A を改行と誤認しない' {
+        $p = Write-TestFile (Join-Path $dir 'utf16be-end.csv') "@timestamp,@message${n}2026-12-26 01:00:00,《" ([Text.Encoding]::BigEndianUnicode)
+        $s = Invoke-TestAnalysis $p
+        try { Assert-Equal 2 $s.Load.Store.Files[0].PhysicalLines; Assert-Equal '《' (Get-TestRecords $s)[0].Message } finally { Close-CwlSession $s }
+    }
 }
 
 Describe '読み込みと件数の整合' {

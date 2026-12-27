@@ -51,7 +51,7 @@ function Invoke-CwlCli {
         $log = New-CwlRunLog -Directory $LogDirectory -KeepDays ([int]$Config.logging.keepDays)
         $log.Masker = New-CwlMasker $Config
         Write-CwlRunLog $log "$(Get-CwlToolName) $(Get-CwlVersion) を CLI モードで開始 (PowerShell $($PSVersionTable.PSVersion))"
-        foreach ($w in $ConfigWarnings) { & $say "注意: $w"; Write-CwlRunLog $log $w 'WARN' }
+        foreach ($w in $ConfigWarnings) { & $say "注意: $(if ($null -ne $log.Masker) { $log.Masker.Mask($w) } else { $w })"; Write-CwlRunLog $log $w 'WARN' }
 
         $session = New-CwlSession $Config
         $files = Resolve-CwlInputFiles -Path $InputPath -Pattern ([string[]]@($Config.input.patterns)) -Recurse:([bool]$Config.input.recurse)
@@ -64,7 +64,7 @@ function Invoke-CwlCli {
         Invoke-CwlAnalyze $session
         Write-CwlSessionLog $log $session
 
-        $partial = $session.Load.FailedFiles -gt 0 -or $session.Load.ErrorRecords -gt 0 -or $session.Filter.RegexTimeouts -gt 0
+        $partial = Test-CwlPartial $session
         $code = if ($partial) { $script:ExitCodes.Partial } else { $script:ExitCodes.Success }
         $outputs = New-Object 'System.Collections.Generic.List[string]'
         [void](New-Item -ItemType Directory -Path $OutputPath -Force -ErrorAction Stop)
@@ -98,9 +98,7 @@ function Invoke-CwlCli {
             $outputs.Add($f); & $say "出力: $f"
         }
         $status = @($script:ExitCodes.Keys | Where-Object { $script:ExitCodes[$_] -eq $code })[0]
-        $manifest = "$base.run.json"
-        for ($i = 2; (Test-Path -LiteralPath $manifest) -and $i -lt 10000; $i++) { $manifest = "$base ($i).run.json" }
-        Write-CwlJson $manifest (New-CwlManifest $session $outputs.ToArray() $status)
+        $manifest = Write-CwlManifest $session $outputs.ToArray() $base $status
         & $say "出力: $manifest"
 
         $f = $session.Filter; $a = $session.Analysis

@@ -53,6 +53,7 @@ param(
     [string]$FileName,
     [switch]$Mask,
     [switch]$NoExcel,
+    [switch]$CheckExcel,
     [switch]$Csv,
     [switch]$Overwrite,
     [switch]$Quiet,
@@ -87,6 +88,20 @@ catch {
 }
 
 if ($Version) { [Console]::Out.WriteLine("AWS CloudWatch Logs Analysis Tool $(Get-CwlVersion)"); exit 0 }
+
+if ($Mode -eq 'CLI' -or $CheckExcel) {
+    # 日本語 Windows では既定の文字コード (CP932) を、それ以外では日本語を表せる UTF-8 を使う。
+    try { [Console]::OutputEncoding = if ([Text.Encoding]::Default.CodePage -in 932, 65001) { [Text.Encoding]::Default } else { New-Object Text.UTF8Encoding $false } } catch { Write-Verbose $_.Exception.Message }
+}
+if ($CheckExcel) {
+    if ($NoExcel) { [Console]::Error.WriteLine('-CheckExcel と -NoExcel は同時に指定できません。'); exit 2 }
+    try {
+        Import-Module (Join-Path $root 'src\ExcelDesigner.psm1') -DisableNameChecking
+        Test-CwlExcelStartup -Quiet:$Quiet
+        exit 0
+    }
+    catch { [Console]::Error.WriteLine("Excel の起動診断に失敗しました。$($_.Exception.Message)"); exit 4 }
+}
 
 # 出力先とログのフォルダーは、なければ作成する。
 foreach ($d in 'input', 'output', 'logs') { [void](New-Item -ItemType Directory -Path (Join-Path $root $d) -Force -ErrorAction SilentlyContinue) }
@@ -148,8 +163,6 @@ catch {
 if (-not $InputPath) { $InputPath = [string[]]@($config.input.paths | Where-Object { $_ }) }
 
 if ($Mode -eq 'CLI') {
-    # 日本語 Windows では既定の文字コード (CP932) を、それ以外では日本語を表せる UTF-8 を使う。
-    try { [Console]::OutputEncoding = if ([Text.Encoding]::Default.CodePage -in 932, 65001) { [Text.Encoding]::Default } else { New-Object Text.UTF8Encoding $false } } catch { Write-Verbose $_.Exception.Message }
     Import-Module (Join-Path $root 'src\Cli.psm1') -DisableNameChecking
     if (-not $InputPath) { $InputPath = @(Join-Path $root 'input') }
     $code = Invoke-CwlCli -Config $config -InputPath $InputPath -OutputPath $OutputPath -LogDirectory $logs -ConfigWarnings $warnings.ToArray() -Quiet:$Quiet

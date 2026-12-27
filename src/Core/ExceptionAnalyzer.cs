@@ -155,6 +155,7 @@ namespace Cwl
         public string MessageCode = "";
 
         public MessageBody(RuleSet rules) { _levels = new LevelDetector(rules); }
+        public MessageBody(CompiledLevelDetector compiled) { _levels = new LevelDetector(compiled); }
 
         public void Extract(LogRecord r)
         {
@@ -165,8 +166,9 @@ namespace Cwl
             TraceText = msg;
             int s = 0;
             while (s < msg.Length && char.IsWhiteSpace(msg[s])) s++;
-            if ((r.Index.Flags & RecFlags.Json) != 0 && _json.TryParse(msg, s))
+            if ((r.Index.Flags & RecFlags.Json) != 0 && _json.TryParseWhole(msg, s))
             {
+                _json.ExpandNested();
                 string inner = _json.Find("message", "msg", "log", "body", "error", "errormessage", "exceptionmessage", "exceptionexceptionmessage");
                 string trace = _json.Find("stacktrace", "exceptionstacktrace", "errorstack", "stack", "thrownextendedstacktrace", "throwable", "excinfo", "exception");
                 Logger = _json.Find("loggername", "logger", "name") ?? "";

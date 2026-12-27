@@ -47,7 +47,8 @@ namespace Cwl
         /// <summary>WARN 系 (WARN / WARNING) かどうか。</summary>
         public static bool IsWarn(LogLevel l) { return l == LogLevel.WARN || l == LogLevel.WARNING; }
 
-        public static string Name(int level) { return ((LogLevel)(byte)level).ToString(); }
+        private static readonly string[] Names = Enum.GetNames(typeof(LogLevel));
+        public static string Name(int level) { return level >= 0 && level < Names.Length ? Names[level] : ((LogLevel)(byte)level).ToString(); }
     }
 
     /// <summary>利用者へそのまま提示できるメッセージを持つ例外。</summary>

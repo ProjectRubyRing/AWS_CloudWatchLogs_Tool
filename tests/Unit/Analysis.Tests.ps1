@@ -18,6 +18,14 @@ Describe 'ログレベルの判定' {
     $s = Invoke-TestAnalysis (New-LogCsv @($cases | ForEach-Object { @{ t = 0; m = $_[0] } }))
     try { $rec = Get-TestRecords $s } finally { Close-CwlSession $s }
     for ($i = 0; $i -lt $cases.Count; $i++) { $want = $cases[$i][1]; $got = $rec[$i]; It "$($cases[$i][0].Substring(0, [Math]::Min(48, $cases[$i][0].Length)).Replace($n, ' ')) → $want" { Assert-Equal $want "$($got.Level)" }.GetNewClosure() }
+    It '利用者定義の規則では (?<level>...) のキャプチャを固定レベルより優先する' {
+        $rules = New-Object Cwl.RuleSet
+        $lr = New-Object Cwl.LevelRule; $lr.Id = 'custom'; $lr.Name = 'Custom'; $lr.Pattern = '^MYLOG\s+(?<level>WARN|ERROR)\b'; $lr.FixedLevel = 'INFO'
+        $rules.LevelRules.Add($lr)
+        $det = New-Object Cwl.LevelDetector $rules
+        Assert-Equal 'WARN' "$($det.Detect('MYLOG WARN test').Level)"
+        Assert-Equal 'ERROR' "$($det.Detect('MYLOG ERROR test').Level)"
+    }
 }
 
 Describe '統計' {
@@ -63,6 +71,10 @@ Describe '例外とスタックトレース' {
     It 'ID や数値だけが異なるメッセージを同じ種類にまとめ、原文も保持する' {
         $s = Invoke-TestAnalysis (New-LogCsv @(1..20 | ForEach-Object { @{ t = $_; m = "ERROR Request ID: REQ-$($_ * 7919) failed after $(10000 + $_)ms from 192.0.2.$_" } }))
         try { Assert-Equal 1 $s.Analysis.Errors.Count; $e = $s.Analysis.Errors[0]; Assert-Equal 20 $e.Count; Assert-Match '<REQUEST_ID>.*<DURATION>.*<IP>' $e.Normalized; Assert-Match 'REQ-7919' (Get-TestRecords $s)[$e.FirstSeq].Message } finally { Close-CwlSession $s }
+    }
+    It '短縮表記の IPv6 アドレスも正規化して同じ種類のエラーにまとめる' {
+        $s = Invoke-TestAnalysis (New-LogCsv @(@{ t = 0; m = 'ERROR connect failed from 2001:db8::1' }, @{ t = 1; m = 'ERROR connect failed from 2001:db8:85a3::8a2e:370:7334' }))
+        try { Assert-Equal 1 $s.Analysis.Errors.Count; Assert-Equal 2 $s.Analysis.Errors[0].Count; Assert-Match '<IP>' $s.Analysis.Errors[0].Normalized } finally { Close-CwlSession $s }
     }
     It 'HTTP ステータス・SQLState・JBoss コードは正規化で失わない' {
         $s = Invoke-TestAnalysis (New-LogCsv @(@{ t = 0; m = 'ERROR WFLYCTL0013: Operation failed' }, @{ t = 1; m = 'ERROR WFLYSRV0026: started with errors' }, @{ t = 2; m = 'ERROR SQLState: 08S01 lost' }, @{ t = 3; m = 'ERROR SQLState: 40001 deadlock' }, @{ t = 4; m = 'ERROR HTTP status 503 returned' }, @{ t = 5; m = 'ERROR HTTP status 500 returned' }))
@@ -124,5 +136,110 @@ Describe '相関と異常の候補' {
         try { Invoke-CwlLoad $s (New-LogCsv @(0..19 | ForEach-Object { @{ t = $_; m = "ERROR $($k[$_ % 5]) broken" } })); Invoke-CwlFilter $s; $o = New-CwlAnalysisOptions $s; $o.MaxErrorKinds = 3; $s.Analysis = [Cwl.AnalysisEngine]::Run($s.Load, $s.Filter, $o, $null); Assert-Equal 3 $s.Analysis.ErrorKinds; Assert-Equal 8 $s.Analysis.UnclassifiedErrors; Assert-Equal 20 ($s.Analysis.Errors | Measure-Object Count -Sum).Sum; Assert-Match '個別に分類していません' ((Get-CwlSessionWarnings $s) -join ' ') } finally { Close-CwlSession $s }
     }
     It 'データが少ない場合は、異常と判定せず不足を示す' { $s = Invoke-TestAnalysis (New-LogCsv @(0..4 | ForEach-Object { @{ t = $_; m = 'ERROR x' } })); try { Assert-Equal 0 $s.Analysis.Anomalies.Count; Assert-Match '不足' (($s.Analysis.AnomalyMethods | ForEach-Object { "$($_.Status) $($_.Detail)" }) -join ' ') } finally { Close-CwlSession $s } }
+    It '移動平均との比: 誤差が 0 に戻った後に浮動小数点誤差で偽の急増を出さない' {
+        # 区間 0..2 で割り切れないエラー率 (1/30=3.333...%, 1/70 など) を出し、区間 3..8 を 0%、区間 9 で 3/30=10% にする。
+        # 直前 5 区間 (4..8) の平均は厳密に 0 であり、移動平均との比の急増候補は 0 件でなければならない。
+        $rows = New-Object 'System.Collections.Generic.List[object]'
+        for ($b = 0; $b -lt 12; $b++) {
+            $err = if ($b -eq 0) { 1 } elseif ($b -eq 1) { 2 } elseif ($b -eq 2) { 1 } elseif ($b -eq 9) { 3 } else { 0 }
+            $tot = if ($b -eq 1) { 30 } else { 35 }
+            for ($k = 0; $k -lt $tot; $k++) { $rows.Add(@{ t = $b * 60 + $k; m = $(if ($k -lt $err) { 'ERROR fail' } else { 'INFO ok' }) }) }
+        }
+        $s = Invoke-TestAnalysis (New-LogCsv $rows.ToArray()) @{ analysis = @{ intervalSeconds = 60 } }
+        try {
+            $rateSpike = @($s.Analysis.Anomalies | Where-Object { $_.Metric -eq 'エラー率' -and $_.Method -eq '移動平均との比' })
+            Assert-Equal 0 $rateSpike.Count
+        } finally { Close-CwlSession $s }
+    }
+    It 'JSON の明示的な単位は仮定とせず、埋め込み JSON でも本文の性能値を抽出する' {
+        $p = New-LogCsv @(@{ t = 0; m = '{"duration":"2s","msg":"ok"}' }, @{ t = 1; m = 'INFO {"k":"v"} duration=150ms' })
+        $s = Invoke-TestAnalysis $p
+        try {
+            $m = @($s.Analysis.Metrics | Where-Object { $_.Rule.Id -eq 'duration' })[0]
+            Assert-Equal 2 $m.All.Count
+            Assert-Equal 0 $m.UnitAssumed
+            Assert-Close 2000 $m.All.Max
+            Assert-Close 150 $m.All.Min
+        } finally { Close-CwlSession $s }
+    }
+    if ($PSVersionTable.PSEdition -ne 'Core') {
+        It 'LogGridView.SortView: 日時不明を昇順の末尾に置き、索引列をディスク読込なしで並べ替える' {
+            $p = Write-TestFile (Join-Path $dir 'sortview.csv') "@timestamp,@message,@logStream${n}invalid,no time,s-b${n}2026-12-26 01:00:02,second,s-a${n}2026-12-26 01:00:01,first,s-c"
+            $s = Invoke-TestAnalysis $p
+            try {
+                $v = [Cwl.FilterEngine]::View($s.Load, 'all')
+                $byTime = [Cwl.LogGridView]::SortView($s.Load, $v, 'time', $false, $s.DisplayZone, $null)
+                $rd = $s.Load.Store.OpenReader()
+                try { Assert-Equal @('first', 'second', 'no time') @($byTime | ForEach-Object { $rd.Read($_).Message }) } finally { $rd.Dispose() }
+                $byStream = [Cwl.LogGridView]::SortView($s.Load, $v, 'stream', $false, $s.DisplayZone, $null)
+                Assert-Equal @('s-a', 's-b', 's-c') @($byStream | ForEach-Object { $s.Load.Store.Sources[$s.Load.Store.Index[$_].SourceId].Stream })
+            } finally { Close-CwlSession $s }
+        }
+    }
+}
+Describe '分析結果の説明と時間帯別の集計' {
+    Import-Module (Join-Path (Get-RepoRoot) 'src\Findings.psm1')
+    Import-Module (Join-Path (Get-RepoRoot) 'src\EvidenceManager.psm1')
+    It 'ごく小さい割合をゼロや全件と区別する' {
+        Assert-Equal '0.0%' (Format-CwlPercent 0)
+        Assert-Equal '0.1% 未満' (Format-CwlPercent 0.00001)
+        Assert-Equal '99.9% 超' (Format-CwlPercent 0.99999)
+        Assert-Equal '100.0%' (Format-CwlPercent 1)
+        Assert-Equal '算出不可' (Format-CwlPercent $null)
+    }
+    It '低速ログの掲載を 0 件にしても統計と試験ラベル別の集計は維持する' {
+        $s = Invoke-TestAnalysis (New-LogCsv @(@{ t = 0; m = 'INFO duration=12ms' }, @{ t = 1; m = 'INFO duration=30ms' })) @{ analysis = @{ slowRecords = 0 } }
+        try {
+            $metric = $s.Analysis.Metrics[0]
+            Assert-Equal 0 $metric.Slowest.Count
+            Assert-Equal 21 $metric.All.Mean
+            Assert-Equal 21 $metric.ByLabel[$s.Analysis.Labels[0].Name].Mean
+        } finally { Close-CwlSession $s }
+    }
+    It '日時不明の ERROR は全体に含め、区間平均には含めない' {
+        $p = Write-TestFile (Join-Path $dir 'mixed.csv') "@timestamp,@message${n}2026-12-26 01:00:00,ERROR x${n}2026-12-26 01:01:00,ERROR x${n}invalid,ERROR x"
+        $s = Invoke-TestAnalysis $p @{ analysis = @{ intervalSeconds = 60 } }
+        try {
+            $f = Get-CwlFindings $s
+            Assert-Equal 3 $s.Analysis.Error
+            Assert-Match '日時不明.*1 件' ($f.Overview -join ' ')
+            Assert-Match '平均.*1\.0 件' ($f.Observations -join ' ')
+        } finally { Close-CwlSession $s }
+    }
+    It '指定期間が日をまたぐ場合は、ログが 1 日に集中していても日付を表示する' {
+        $p = New-LogCsv @(@{ t = 0; m = 'ERROR x' }, @{ t = 1; m = 'ERROR x' })
+        $s = Invoke-TestAnalysis $p @{ time = @{ start = '2026-12-25'; end = '2026-12-27' }; analysis = @{ intervalSeconds = 60 } }
+        try {
+            $text = (Get-CwlFindings $s).Observations -join ' '
+            Assert-Match '最も多い時間帯.*2026/12/26' $text
+            Assert-Match '平均は 0\.1 件未満' $text
+        } finally { Close-CwlSession $s }
+    }
+    It '集計対象の大文字・小文字を区別せず、表示対象に絞り込む' {
+        $p = New-LogCsv @(@{ t = 0; m = 'ERROR failed' }, @{ t = 1; m = 'INFO done' })
+        $s = Invoke-TestAnalysis $p @{ search = @{ pattern = 'done' }; analysis = @{ target = 'Displayed' } }
+        try { Assert-Equal 1 $s.Analysis.Total; Assert-Equal 0 $s.Analysis.Error } finally { Close-CwlSession $s }
+    }
+    It 'ファイル別の入力タイムゾーンを記録し、UTC を仮定した件数を区別する' {
+        $p = New-LogCsv @(@{ t = 0; m = 'INFO local' })
+        $q = New-LogCsv @(@{ t = 1; m = 'INFO utc' })
+        $s = Invoke-TestAnalysis @($p, $q) @{ input = @{ files = @(@{ path = $p; timeZone = 'JST' }) } }
+        try {
+            $m = New-CwlManifest $s
+            Assert-Match '1 件.*UTC と仮定' ($m.warnings -join ' ')
+            Assert-Equal 'Tokyo Standard Time' $m.inputs[0].inputTimeZone
+            Assert-Equal $false $m.inputs[0].inputTimeZoneAssumed
+            Assert-Equal $true $m.inputs[1].inputTimeZoneAssumed
+        } finally { Close-CwlSession $s }
+    }
+    It '1 件だけでも指定期間の両端とログの間隔を判定し、掲載件数を制限する' {
+        $s = Invoke-TestAnalysis (New-LogCsv @( @{ t = 0; m = 'INFO x' } )) @{ time = @{ start = '2026-12-26 09:57'; end = '2026-12-26 10:02' }; anomaly = @{ maxGaps = 1 } }
+        try {
+            Assert-Equal 2 $s.Analysis.GapCount
+            Assert-Equal 1 $s.Analysis.Gaps.Count
+            Assert-Equal 180 $s.Analysis.Gaps[0].Seconds
+            Assert-Equal $null $s.Analysis.IntervalP95Seconds
+        } finally { Close-CwlSession $s }
+    }
 }
 Complete-Tests

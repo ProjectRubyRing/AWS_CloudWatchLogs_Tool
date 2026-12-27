@@ -40,6 +40,7 @@ namespace Cwl
         private int _segStart;
         private bool _eof;
         private bool _overflow;
+        private string _pendingRaw;
         private long _line = 1;
 
         public CsvParser(TextReader reader, char delimiter, char quote, int maxRecordChars)
@@ -79,7 +80,7 @@ namespace Cwl
         }
 
         /// <summary>直前に読んだレコードの原文 (末尾の改行は含まない)。次の Read まで有効。</summary>
-        public string GetRawText() { return new string(_buf, _recStart, _recEnd - _recStart); }
+        public string GetRawText() { return _pendingRaw ?? new string(_buf, _recStart, _recEnd - _recStart); }
 
         /// <summary>1 レコード読む。入力の終端では false を返す。</summary>
         public bool Read(List<string> fields)
@@ -87,6 +88,7 @@ namespace Cwl
             fields.Clear();
             Status = CsvStatus.Ok;
             _overflow = false;
+            _pendingRaw = null;
             _recStart = _pos;
             RecordLine = _line;
             RecordEndLine = _line;
@@ -217,8 +219,15 @@ namespace Cwl
                 {
                     _pos = _end;
                     if (Fill()) continue;
-                    // 終端、または改行のないまま上限に達した巨大データ。読めた範囲を 1 件の不正レコードとして確定する。
-                    _overflow = false;
+                    if (_overflow)
+                    {
+                        // 1 レコードの上限を超える改行なしデータ。保持できた範囲を原文とし、残りの行は読み飛ばして後続レコードへ復帰する。
+                        _overflow = false;
+                        _recEnd = _end;
+                        RecordEndLine = SkipOverflowRest(line);
+                        return;
+                    }
+                    // 入力の終端。読めた範囲を 1 件の不正レコードとして確定する。
                     _recEnd = _end;
                     _pos = _end;
                     RecordEndLine = line;
@@ -245,6 +254,56 @@ namespace Cwl
                 }
                 line++;
             }
+        }
+
+        /// <summary>上限を超えた不正レコードの残骸を次の改行まで読み飛ばし、後続レコードに混入しないようにする。</summary>
+        private long SkipOverflowRest(long line)
+        {
+            // GetRawText() が呼ばれる前にバッファを上書きしないよう、原文を保持する退避は行わず末尾の改行まで _reader から直接読み飛ばす。
+            char[] skip = new char[4096];
+            bool prevCr = false;
+            while (true)
+            {
+                int n = _reader.Read(skip, 0, skip.Length);
+                if (n <= 0)
+                {
+                    _eof = true;
+                    _pos = _end;
+                    _line = line + (prevCr ? 1 : 0);
+                    return line;
+                }
+                for (int i = 0; i < n; i++)
+                {
+                    char c = skip[i];
+                    if (prevCr)
+                    {
+                        int nextStart = (c == '\n') ? i + 1 : i;
+                        PutBackSkipped(skip, nextStart, n - nextStart);
+                        _line = line + 1;
+                        return line;
+                    }
+                    if (c == '\n')
+                    {
+                        PutBackSkipped(skip, i + 1, n - (i + 1));
+                        _line = line + 1;
+                        return line;
+                    }
+                    if (c == '\r') prevCr = true;
+                }
+            }
+        }
+
+        private void PutBackSkipped(char[] skip, int offset, int count)
+        {
+            // 直前に確定した原文 (_recStart.._recEnd) は保持しつつ、次の Read で残りを読めるよう末尾に余白があれば追記する。
+            // _buf が満杯のときは _recRaw に退避してバッファ先頭へ戻す。
+            if (count == 0) { _pos = _end; return; }
+            _pendingRaw = new string(_buf, _recStart, _recEnd - _recStart);
+            Array.Copy(skip, offset, _buf, 0, count);
+            _recStart = 0;
+            _recEnd = 0;
+            _pos = 0;
+            _end = count;
         }
 
         private bool LooksLikeRecordStart(int offset)
@@ -452,16 +511,26 @@ namespace Cwl
                     if (n <= 0) break;
                     if (headLen == 0) { headLen = Math.Min(4, n); Array.Copy(buf, head, headLen); }
                     Task hashing = full ? Task.Factory.StartNew(delegate { sha.TransformBlock(buf, 0, n, null, 0); }) : null;
+                    long crLf = r.CrLf, lf = r.Lf, cr = r.Cr;
+                    bool nonAscii = r.NonAscii;
                     for (int i = 0; i < n; i++)
                     {
                         byte b = buf[i];
+                        if (b >= 0x20 && b < 0x80)
+                        {
+                            if (prevCr) { cr++; prevCr = false; }
+                            if (u8.InSequence) u8.Next(b);
+                            if (sj.InTrail) sj.Next(b);
+                            continue;
+                        }
                         if (b == 0) { if (((pos + i) & 1) == 0) evenNul++; else oddNul++; }
-                        if (b == 0x0A) { if (prevCr) r.CrLf++; else r.Lf++; prevCr = false; }
-                        else { if (prevCr) r.Cr++; prevCr = b == 0x0D; }
-                        if (b >= 0x80) r.NonAscii = true;
+                        if (b == 0x0A) { if (prevCr) crLf++; else lf++; prevCr = false; }
+                        else { if (prevCr) cr++; prevCr = b == 0x0D; }
+                        if (b >= 0x80) nonAscii = true;
                         u8.Next(b);
                         sj.Next(b);
                     }
+                    r.CrLf = crLf; r.Lf = lf; r.Cr = cr; r.NonAscii = nonAscii;
                     if (hashing != null) hashing.Wait();
                     if (pos == 0 && ((headLen >= 2 && ((head[0] == 0xFF && head[1] == 0xFE) || (head[0] == 0xFE && head[1] == 0xFF))) || evenNul + oddNul > n / 10))
                     {
@@ -519,6 +588,7 @@ namespace Cwl
             private int _need;
             private byte _lo = 0x80, _hi = 0xBF;
             public long Invalid;
+            public bool InSequence { get { return _need > 0; } }
 
             public void Next(byte b)
             {
@@ -542,6 +612,7 @@ namespace Cwl
         {
             private bool _trail;
             public long Invalid;
+            public bool InTrail { get { return _trail; } }
 
             public void Next(byte b)
             {

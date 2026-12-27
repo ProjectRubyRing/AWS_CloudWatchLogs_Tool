@@ -25,7 +25,9 @@ namespace Cwl
             DisplayClock clock = new DisplayClock(o.DisplayZone);
             bool displayedOnly = o.Target == "displayed";
             if (!displayedOnly && o.Target != "population") throw new CwlException("CONFIG", "集計対象「" + o.Target + "」は指定できません (population / displayed)。");
-            r.Target = FilterEngine.View(load, displayedOnly ? "displayed" : "population");
+            long count = displayedOnly ? filter.Displayed : filter.Population;
+            r.Target = count == load.Order.Length ? (int[])load.Order.Clone() :
+                FilterEngine.View(load, displayedOnly ? "displayed" : "population");
 
             progress.Begin("集計 (件数・時系列・出所)", r.Target.Length);
             SourceState[] sources = BasicPass(r, store, progress);
@@ -373,6 +375,8 @@ namespace Cwl
             Dictionary<string, ExceptionStat> classes = new Dictionary<string, ExceptionStat>(StringComparer.Ordinal);
             Dictionary<int, KeyValuePair<ErrorGroup, int>> runs = new Dictionary<int, KeyValuePair<ErrorGroup, int>>();
             CorrelationAnalyzer.Seeds seeds = new CorrelationAnalyzer.Seeds();
+            CompiledLevelDetector compiledLevels = targets.Count > 0 ? new CompiledLevelDetector(store.Rules) : null;
+            CompiledNormalizationRules compiledNorm = targets.Count > 0 ? new CompiledNormalizationRules(o.Normalization, o.RegexTimeoutMs) : null;
             List<ErrorLocal> locals = new List<ErrorLocal>();
             try
             {
@@ -381,8 +385,8 @@ namespace Cwl
                     {
                         ErrorLocal l = new ErrorLocal();
                         l.Reader = store.OpenReader();
-                        l.Body = new MessageBody(store.Rules);
-                        l.Normalizer = new LogNormalizer(o.Normalization, o.RegexTimeoutMs);
+                        l.Body = new MessageBody(compiledLevels);
+                        l.Normalizer = new LogNormalizer(compiledNorm);
                         lock (locals) locals.Add(l);
                         return l;
                     },
@@ -490,7 +494,7 @@ namespace Cwl
                     e.SampleSeq = it.Seq;
                     classes[c.Key] = e;
                 }
-                if (e.SampleMessage.Length == 0) e.SampleMessage = it.Messages[q];
+                if (e.SampleMessage.Length == 0 && it.Messages[q].Length > 0) { e.SampleMessage = it.Messages[q]; e.SampleSeq = it.Seq; }
                 if (seen == null) seen = new HashSet<string>(StringComparer.Ordinal);
                 bool firstInRecord = seen.Add(c.Key);
                 if (firstInRecord)
@@ -559,9 +563,9 @@ namespace Cwl
 
         // ------------------------------------------------------------------ ログの間隔
 
-        private static void EdgeGap(List<Gap> all, double limit, long from, long to, string edge)
+        private static void AddGapIfLong(List<Gap> all, double limit, long from, long to, string edge)
         {
-            if ((to - from) / (double)TimeSpan.TicksPerSecond < limit) return;
+            if (to <= from || (to - from) / (double)TimeSpan.TicksPerSecond < limit) return;
             Gap g = new Gap();
             g.From = from;
             g.To = to;
@@ -573,29 +577,41 @@ namespace Cwl
         {
             int n = (int)(r.Total - r.NoTime);
             r.GapThresholdSeconds = r.Options.GapMinSeconds;
-            if (n < 2) return;
-            double[] d = new double[n - 1];
-            for (int k = 1; k < n; k++) d[k - 1] = (store.Index[r.Target[k]].UtcTicks - store.Index[r.Target[k - 1]].UtcTicks) / (double)TimeSpan.TicksPerSecond;
-            double[] sorted = (double[])d.Clone();
-            Array.Sort(sorted);
-            r.IntervalMeanSeconds = Stats.Mean(sorted);
-            r.IntervalMedianSeconds = Stats.Percentile(sorted, 0.5, PercentileMethod.Inclusive);
-            r.IntervalP95Seconds = Stats.Percentile(sorted, 0.95, PercentileMethod.Inclusive);
-            r.IntervalMaxSeconds = sorted[sorted.Length - 1];
-            double limit = Math.Max(r.Options.GapMinSeconds, r.IntervalP95Seconds.Value * r.Options.GapFactor);
+            if (n == 0) return;
+            double limit = r.Options.GapMinSeconds;
+            if (n >= 2)
+            {
+                double[] sorted = new double[n - 1];
+                long prev = r.MinTicks;
+                for (int k = 1; k < n; k++)
+                {
+                    long next = store.Index[r.Target[k]].UtcTicks;
+                    sorted[k - 1] = (next - prev) / (double)TimeSpan.TicksPerSecond;
+                    prev = next;
+                }
+                Array.Sort(sorted);
+                r.IntervalMeanSeconds = Stats.Mean(sorted);
+                r.IntervalMedianSeconds = Stats.Percentile(sorted, 0.5, PercentileMethod.Inclusive);
+                r.IntervalP95Seconds = Stats.Percentile(sorted, 0.95, PercentileMethod.Inclusive);
+                r.IntervalMaxSeconds = sorted[sorted.Length - 1];
+                limit = Math.Max(limit, r.IntervalP95Seconds.Value * r.Options.GapFactor);
+            }
             r.GapThresholdSeconds = limit;
             List<Gap> all = new List<Gap>();
-            for (int k = 1; k < n; k++)
+            // 最長の間隔も閾値に達しない場合は、元の並びを再走査する必要がない。
+            if (r.IntervalMaxSeconds >= limit)
             {
-                if (d[k - 1] < limit) continue;
-                Gap g = new Gap();
-                g.From = store.Index[r.Target[k - 1]].UtcTicks;
-                g.To = store.Index[r.Target[k]].UtcTicks;
-                all.Add(g);
+                long from = r.MinTicks;
+                for (int k = 1; k < n; k++)
+                {
+                    long to = store.Index[r.Target[k]].UtcTicks;
+                    AddGapIfLong(all, limit, from, to, "");
+                    from = to;
+                }
             }
             // 利用者が期間を指定した場合は、期間の開始から最初のログまでと、最後のログから期間の終了までも調べる。
-            EdgeGap(all, limit, r.RangeStart, r.MinTicks, "期間の開始から最初のログまで");
-            EdgeGap(all, limit, r.MaxTicks, r.RangeEnd, "最後のログから期間の終了まで");
+            AddGapIfLong(all, limit, r.RangeStart, r.MinTicks, "期間の開始から最初のログまで");
+            AddGapIfLong(all, limit, r.MaxTicks, r.RangeEnd, "最後のログから期間の終了まで");
             r.GapCount = all.Count;
             all.Sort(delegate(Gap a, Gap b) { int c = b.Seconds.CompareTo(a.Seconds); return c != 0 ? c : a.From.CompareTo(b.From); });
             if (all.Count > r.Options.MaxGaps) all.RemoveRange(r.Options.MaxGaps, all.Count - r.Options.MaxGaps);

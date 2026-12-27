@@ -311,7 +311,7 @@ namespace Cwl
             if (i < v.Length && v[i] == '{' && v.TrimEnd().EndsWith("}", StringComparison.Ordinal))
             {
                 JsonDocument j = new JsonDocument();
-                if (j.TryParse(v, i)) c.JsonLike++;
+                if (j.TryParseWhole(v, i)) c.JsonLike++;
             }
             string trimmed = v.TrimEnd('\r', '\n');
             if (trimmed.IndexOf('\n') >= 0 || trimmed.IndexOf('\r') >= 0) c.MultiLine++;
@@ -358,7 +358,7 @@ namespace Cwl
             if (name.StartsWith("@", StringComparison.Ordinal)) return ""; // @maxMemoryUsed などは CloudWatch が生成するレコード単位の値
             string k = JsonDocument.NormalizeName(name);
             if (Regex.IsMatch(k, @"(?:ratio|rate|percent|pct)$|率$|割合$")) return "ratio";
-            if (Regex.IsMatch(k, @"^p\d{2,3}|p\d{2,3}$|p\d{2,3}(?:ms|sec|s)$|percentile|median|ninetieth|ninetyfifth|ninetyninth|中央値|パーセンタイル")) return "pct";
+            if (Regex.IsMatch(k, @"^p\d{2,3}(?:$|ms$|sec$|s$|us$)|p\d{2,3}$|p\d{2,3}(?:ms|sec|s)$|percentile|median|ninetieth|ninetyfifth|ninetyninth|中央値|パーセンタイル")) return "pct";
             if (Regex.IsMatch(k, @"stddev|標準偏差")) return "stddev";
             if (Regex.IsMatch(k, @"^avg|avg$|average|^mean|mean$|平均")) return "avg";
             if (Regex.IsMatch(k, @"^max|max$|maximum|最大")) return "max";

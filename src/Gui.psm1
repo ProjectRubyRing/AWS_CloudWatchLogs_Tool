@@ -291,7 +291,7 @@ function Save-UiMapping {
     $f = Get-UiSelectedFile
     if ($null -eq $f -or $null -eq $f.Info -or $null -ne $u.Job) { return }
     [void]$u.MapGrid.EndEdit(); [void]$u.MetricGrid.EndEdit()
-    $targets = @($f); if ($u.ApplyAllBox.Checked) { $targets = @($u.Files | Where-Object { $null -ne $_.Info -and ($_.Info.ColumnNames -join "`t") -eq ($f.Info.ColumnNames -join "`t") }) }
+    $targets = @($f); if ($u.ApplyAllBox.Checked) { $targets = @($f) + @($u.Files | Where-Object { -not [object]::ReferenceEquals($_, $f) -and $null -ne $_.Info -and ($_.Info.ColumnNames -join "`t") -eq ($f.Info.ColumnNames -join "`t") }) }
     foreach ($t in $targets) {
         foreach ($k in 'encoding', 'delimiter', 'hasHeader', 'kind', 'epochUnit') { $t.Settings[$k] = $u.MapChoices[$k][[string]$u.MapCombos[$k].SelectedItem] }
         $t.Settings['timestampFormat'] = $u.TsFormatBox.Text.Trim()
@@ -301,6 +301,9 @@ function Save-UiMapping {
             $value = [string]$row.Cells['column'].Value; $at = $f.Info.Format.RoleIndex([string]$row.Tag)
             $auto = if ($at -ge 0) { $f.Info.ColumnNames[$at] } else { '(なし)' }
             if ($value -ne $auto) { $map[[string]$row.Tag] = if ($value -eq '(なし)') { '' } else { $value } }
+        }
+        if (-not [object]::ReferenceEquals($t, $f)) {
+            foreach ($mk in @($f.Settings['mapping'].Keys)) { $map[$mk] = $f.Settings['mapping'][$mk] }
         }
         $m = $t.Settings['metricColumns']; $m.Clear()
         foreach ($row in $u.MetricGrid.Rows) { if ($row.Cells['use'].Value) { $m[[string]$row.Cells['name'].Value] = if ($row.Cells['unit'].Value -eq '換算しない') { '' } else { [string]$row.Cells['unit'].Value } } }
@@ -403,7 +406,7 @@ function Read-UiConfig {
         if ($script:Intervals.Contains($text)) { $c.analysis.intervalSeconds = [long]$script:Intervals[$text] }
         else { $sec = 0.0; if ([double]::TryParse(($text -replace '\s*秒$', ''), [ref]$sec) -and $sec -gt 0) { $c.analysis.intervalSeconds = $sec } else { throw (New-Object Cwl.CwlException 'CONFIG', "集計間隔「$text」を解釈できません。一覧から選ぶか、秒数を入力してください。") } }
         if ($u.ThresholdBox.Value -gt 0) { $c.metricThresholds['*'] = [double]$u.ThresholdBox.Value } else { [void]$c.metricThresholds.Remove('*') }
-        $c.correlation.ids = @($u.CorrBox.Text -split '[,\s]+' | Where-Object { $_ }); $c.correlation.times = @($u.CorrTimeBox.Text -split '\s*[,;]\s*' | Where-Object { $_ })
+        $c.correlation.ids = @($u.CorrBox.Text -split '[,\s]+' | Where-Object { $_ }); $c.correlation.times = @($u.CorrTimeBox.Text -split '\s*;\s*|\s*,\s*(?=\d{4}[-/])' | Where-Object { $_ })
         $c.correlation.windowSeconds = [double]$u.WindowBox.Value
         $c.report.title = if ($u.TitleBox.Text.Trim()) { $u.TitleBox.Text.Trim() } else { 'CloudWatch Logs 分析報告' }
         $c.report.author = $u.AuthorBox.Text.Trim(); $c.report.organization = $u.OrgBox.Text.Trim(); $c.report.classification = $u.ClassBox.Text.Trim()
@@ -494,7 +497,7 @@ function Start-UiAnalysis {
     if ($null -ne $u.Job) { return }
     if ($u.Files.Count -eq 0) { [void](Show-UiMessage '分析する CSV ファイルを追加してください。'); return }
     $c = Read-UiConfig; if ($null -eq $c) { return }
-    $zoneKey = "$($c.input.timeZone)|$($c.input.fieldCountPolicy)"
+    $zoneKey = "$($c.input.timeZone)|$($c.input.fieldCountPolicy)|$($c.input.encoding)|$($c.input.delimiter)|$($c.input.hasHeader)|$($c.input.kind)|$($c.input.epochUnit)|$($c.input.timestampFormat)|$($c.input.maxRecordChars)|$($c.input.labelBy)"
     $needLoad = $u.NeedLoad -or $null -eq $u.Session -or $null -eq $u.Session.Load -or $u.LoadedZone -ne $zoneKey
     $old = $u.Session
     $s = New-CwlSession $c $u.Progress
@@ -505,7 +508,7 @@ function Start-UiAnalysis {
     $u.Grid.Bind($null, $null, $null, [TimeZoneInfo]::Utc)
     $u.Pending = $s; $u.PendingZone = $zoneKey
     Add-UiLog $(if ($needLoad) { "分析を開始しました ($($u.Files.Count) ファイル)。" } else { '条件を変更して再検索します。' })
-    [void](Start-UiJob '分析' 'param($Session, $Old, $Paths, $NeedLoad) if ($null -ne $Old) { Close-CwlSession $Old }; if ($NeedLoad) { Invoke-CwlLoad $Session $Paths }; Invoke-CwlFilter $Session; Invoke-CwlAnalyze $Session' @{ Session = $s; Old = $old; Paths = [string[]]@($u.Files | ForEach-Object { $_.Path }); NeedLoad = $needLoad } {
+    $started = Start-UiJob '分析' 'param($Session, $Old, $Paths, $NeedLoad) if ($null -ne $Old) { Close-CwlSession $Old }; if ($NeedLoad) { Invoke-CwlLoad $Session $Paths }; Invoke-CwlFilter $Session; Invoke-CwlAnalyze $Session' @{ Session = $s; Old = $old; Paths = [string[]]@($u.Files | ForEach-Object { $_.Path }); NeedLoad = $needLoad } {
             param($r)
             $u = $script:ui
             Complete-UiLoad
@@ -517,8 +520,8 @@ function Start-UiAnalysis {
             $u = $script:ui
             $u.Pending.Filter = $null; $u.Pending.Analysis = $null
             if ($null -ne $u.Pending.Load) { Complete-UiLoad } else { $u.Session = $null; $u.NeedLoad = $true }
-        })
-    $u.Session = $null
+        }
+    if ($started) { $u.Session = $null }
 }
 
 function Complete-UiLoad {
@@ -604,8 +607,22 @@ function Show-UiDetail {
     if ($r.Index.HttpStatus) { $rows.Add(@('HTTP ステータス', "$($r.Index.HttpStatus)")) }
     if ($r.Index.DupKind) { $rows.Add(@('重複候補', [Cwl.RowSource]::DuplicateLabel($r.Index.DupKind))) }
     for ($i = 0; $i -lt $r.Fields.Length; $i++) { if ($i -ne $r.File.ColMessage -and $r.Fields[$i]) { $rows.Add(@("列: $($r.File.ColumnNames[$i])", [Cwl.LogGridView]::OneLine($r.Fields[$i], 2000))) } }
-    $json = New-Object Cwl.JsonDocument; $b = $r.Message.IndexOf('{')
-    if ($b -ge 0 -and $json.TryParse($r.Message, $b)) { foreach ($j in ($json.Fields | Select-Object -First 200)) { $rows.Add(@("JSON: $($j.Key)", [Cwl.LogGridView]::OneLine($j.Value, 2000))) } }
+    $json = New-Object Cwl.JsonDocument
+    $parsedJson = $false
+    $msg = $r.Message
+    if (-not [string]::IsNullOrEmpty($msg)) {
+        $st = 0; while ($st -lt $msg.Length -and [char]::IsWhiteSpace($msg[$st])) { $st++ }
+        if ($st -lt $msg.Length -and $msg[$st] -eq '{' -and $json.TryParseWhole($msg, $st)) { $parsedJson = $true }
+        else {
+            $b = $msg.IndexOf('{"', [StringComparison]::Ordinal)
+            if ($b -ge 0 -and $json.TryParse($msg, $b)) { $parsedJson = $true }
+            else {
+                $b = $msg.IndexOf('{')
+                if ($b -ge 0 -and $json.TryParse($msg, $b)) { $parsedJson = $true }
+            }
+        }
+    }
+    if ($parsedJson) { $json.ExpandNested(); foreach ($j in ($json.Fields | Select-Object -First 200)) { $rows.Add(@("JSON: $($j.Key)", [Cwl.LogGridView]::OneLine($j.Value, 2000))) } }
     foreach ($x in $rows) { [void]$u.AttrGrid.Rows.Add([object[]]$x) }
     if ($cut) { Add-UiLog '選択したログが長いため、画面には先頭の 200,000 文字だけを表示しています。' 'WARN' }
 }
@@ -616,7 +633,7 @@ function Update-UiAnalysis {
     $u.ErrorGrid.Rows.Clear()
     if ($null -eq $s -or $null -eq $s.Analysis) { $u.FindingBox.Text = '分析を実行すると、要点を表示します。'; return }
     $fd = Get-CwlFindings $s
-    $lines = @('【概要】') + @($fd.Overview) + @('', '【観測事項】') + @($fd.Observations | ForEach-Object { "・$_" }) + @('', '【追加調査が必要な事項】') + @($fd.FollowUps | ForEach-Object { "・$_" }) + @('', '【分析上の制約】') + @($fd.Limits | ForEach-Object { "・$_" })
+    $lines = @('【概要】') + @($fd.Overview) + @('', '【観測事項】') + @($fd.Observations | ForEach-Object { "・$_" }) + @('', '【次に確認すること】') + @($fd.FollowUps | ForEach-Object { "・$_" }) + @('', '【分析上の制約】') + @($fd.Limits | ForEach-Object { "・$_" })
     $u.FindingBox.Lines = [string[]]$lines
     $u.FindingBox.Select(0, 0)
     $clock = New-Object Cwl.DisplayClock $s.DisplayZone
@@ -706,8 +723,8 @@ function Start-UiExport {
     $u.Log.Masker = Get-CwlSessionMasker $u.Session
     $u.Session.StartedAt = Get-Date
     Add-UiLog $(if ($CsvOnly) { 'CSV の出力を開始しました。' } else { 'Excel 資料の作成を開始しました。' })
-    $csvJob = 'param($Session, $Dir) $base = Get-CwlOutputPath $Session $Dir; $f = Export-CwlCsv -Session $Session -Rows $null -Key "matched" -Seqs ([Cwl.FilterEngine]::View($Session.Load, "displayed")) -BasePath $base; $m = [IO.Path]::ChangeExtension($f, ".run.json"); Write-CwlJson $m (New-CwlManifest $Session @($f) "Success"); [pscustomobject]@{ Files = @($f); Notices = @(); Manifest = $m }'
-    $excelJob = 'param($Session, $Dir) $r = Export-CwlExcel $Session $Dir; $files = New-Object "System.Collections.Generic.List[string]"; $files.AddRange([string[]]$r.Files); if ($Session.Config.csv.displayed) { $files.Add((Export-CwlCsv -Session $Session -Rows $null -Key "matched" -Seqs ([Cwl.FilterEngine]::View($Session.Load, "displayed")) -BasePath $r.Files[0])) }; $m = [IO.Path]::ChangeExtension($r.Files[0], ".run.json"); Write-CwlJson $m (New-CwlManifest $Session $files.ToArray() "Success"); [pscustomobject]@{ Files = $files.ToArray(); Notices = $r.Notices; Manifest = $m }'
+    $csvJob = 'param($Session, $Dir) $base = Get-CwlOutputPath $Session $Dir; $f = Export-CwlCsv -Session $Session -Rows $null -Key "matched" -Seqs ([Cwl.FilterEngine]::View($Session.Load, "displayed")) -BasePath $base; $m = Write-CwlManifest $Session @($f) ([IO.Path]::ChangeExtension($f, $null).TrimEnd(".")); [pscustomobject]@{ Files = @($f); Notices = @(); Manifest = $m }'
+    $excelJob = 'param($Session, $Dir) $r = Export-CwlExcel $Session $Dir; $files = New-Object "System.Collections.Generic.List[string]"; $files.AddRange([string[]]$r.Files); if ($Session.Config.csv.displayed) { $files.Add((Export-CwlCsv -Session $Session -Rows $null -Key "matched" -Seqs ([Cwl.FilterEngine]::View($Session.Load, "displayed")) -BasePath $r.Files[0])) }; $m = Write-CwlManifest $Session $files.ToArray() ([IO.Path]::ChangeExtension($r.Files[0], $null).TrimEnd(".")); [pscustomobject]@{ Files = $files.ToArray(); Notices = $r.Notices; Manifest = $m }'
     [void](Start-UiJob $(if ($CsvOnly) { 'CSV 出力' } else { 'Excel 出力' }) $(if ($CsvOnly) { $csvJob } else { $excelJob }) @{ Session = $u.Session; Dir = $u.OutputPath } {
             param($r)
             $u = $script:ui; $x = $r[$r.Count - 1]
@@ -902,15 +919,31 @@ function New-UiResultPanel {
     foreach ($p in @(10, '前後 10 秒'), @(30, '前後 30 秒'), @(60, '前後 1 分'), @(300, '前後 5 分'), @(600, '前後 10 分')) { $m = & $item $p[1] { param($s, $e) Show-UiAround ([double]$s.Tag) } $near; $m.Tag = $p[0] }
     [void](& $item '指定した秒数 (「集計・出力」の前後の秒数)' { Show-UiAround ([double]$script:ui.WindowBox.Value) } $near)
     [void]$menu.Items.Add('-')
-    [void](& $item '同じログストリームを除外' { $u = $script:ui; $r = $u.Grid.RecordAt($u.Grid.CurrentRow.Index); if ($r.Source.Stream) { [void]$u.HiddenStreams.Add($r.Source.Stream); Update-UiStreams; Start-UiAnalysis } })
-    [void](& $item '選択した文字列を除外条件に追加' { $t = $script:ui.DetailBox.SelectedText.Trim(); if ($t) { Add-UiExclude -Value $t; Start-UiAnalysis } else { [void](Show-UiMessage '下の「ログ全文」で、除外したい文字列を選択してから実行してください。') } })
+    [void](& $item '同じログストリームを除外' { $u = $script:ui; if ($null -eq $u.Grid.CurrentRow -or $null -ne $u.Job) { return }; $r = $u.Grid.RecordAt($u.Grid.CurrentRow.Index); if ($null -ne $r -and $r.Source.Stream) { [void]$u.HiddenStreams.Add($r.Source.Stream); Update-UiStreams; Start-UiAnalysis } })
+    [void](& $item '選択した文字列を除外条件に追加' { $u = $script:ui; if ($null -ne $u.Job) { return }; $t = $u.DetailBox.SelectedText.Trim(); if ($t) { Add-UiExclude -Value $t; Start-UiAnalysis } else { [void](Show-UiMessage '下の「ログ全文」で、除外したい文字列を選択してから実行してください。') } })
     $grid.ContextMenuStrip = $menu
     # ---- 詳細
     $u.DetailBox = New-Ui RichTextBox @{ Dock = 'Fill'; ReadOnly = $true; BackColor = 'White'; BorderStyle = 'None'; WordWrap = $true; DetectUrls = $false; Font = $u.MonoFont }
     $u.AttrGrid = New-UiGrid @(@('k', '項目', 'text', 170), @('v', '値', 'text', 0)); $u.AttrGrid.Dock = 'Fill'; $u.AttrGrid.ReadOnly = $true; $u.AttrGrid.EditMode = 'EditProgrammatically'
     $u.FindingBox = New-Ui TextBox @{ Multiline = $true; ReadOnly = $true; Dock = 'Fill'; ScrollBars = 'Vertical'; BackColor = 'White'; BorderStyle = 'None'; Text = '分析を実行すると、要点を表示します。' }
     $u.ErrorGrid = New-UiGrid @(@('r', '順位', 'text', 45), @('c', '件数', 'text', 60), @('l', 'レベル', 'text', 70), @('m', 'メッセージ (正規化後)', 'text', 380), @('e', '例外クラス', 'text', 260), @('d', '最も下層の Caused by', 'text', 220), @('f', '最初の発生', 'text', 165), @('g', '最後の発生', 'text', 165)); $u.ErrorGrid.Dock = 'Fill'; $u.ErrorGrid.ReadOnly = $true; $u.ErrorGrid.EditMode = 'EditProgrammatically'; $u.ErrorGrid.SelectionMode = 'FullRowSelect'
-    $u.ErrorGrid.Add_CellDoubleClick({ param($s, $e) $u = $script:ui; if ($e.RowIndex -lt 0) { return }; $u.ViewBox.SelectedItem = 'ERROR 系'; Update-UiView; Set-UiGrid $u.Grid.View '' ([int]$u.ErrorGrid.Rows[$e.RowIndex].Tag); $u.DetailTabs.SelectedIndex = 0 })
+    $u.ErrorGrid.Add_CellDoubleClick({
+        param($s, $e)
+        $u = $script:ui
+        if ($e.RowIndex -lt 0 -or $null -eq $u.Session -or $null -eq $u.Session.Load -or $null -ne $u.Job) { return }
+        $seq = [int]$u.ErrorGrid.Rows[$e.RowIndex].Tag
+        $view = [Cwl.FilterEngine]::View($u.Session.Load, 'errors')
+        $targetLabel = 'ERROR 系'
+        if ([Array]::IndexOf($view, $seq) -lt 0) {
+            $view = [Cwl.FilterEngine]::View($u.Session.Load, 'population')
+            $targetLabel = '集計対象'
+        }
+        $u.Updating = $true
+        try { $u.ViewBox.SelectedItem = $targetLabel } finally { $u.Updating = $false }
+        $u.RelatedLabel.Text = ''; $u.BackButton.Visible = $false
+        Set-UiGrid $view '' $seq
+        $u.DetailTabs.SelectedIndex = 0
+    })
     $tabs = New-Object Cwl.MonoTabControl; $tabs.Dock = 'Fill'; $u.DetailTabs = $tabs
     foreach ($p in @('ログ全文', $u.DetailBox), @('属性', $u.AttrGrid), @('分析結果の要点', $u.FindingBox), @('エラーの種類別ランキング', $u.ErrorGrid)) { $page = New-Object Windows.Forms.TabPage $p[0]; $page.BackColor = 'White'; $page.Padding = '4,4,4,4'; $page.Controls.Add($p[1]); [void]$tabs.TabPages.Add($page) }
     $top = New-UiTable @(@('Absolute', 58), @('AutoSize', 0), @('Percent', 100)) @($kpi, $bar, $grid) '0,0,0,0'

@@ -100,9 +100,10 @@ namespace Cwl
             f.EncodingOverridden = !string.IsNullOrWhiteSpace(enc) && !string.Equals(enc, "auto", StringComparison.OrdinalIgnoreCase);
             if (f.EncodingOverridden)
             {
-                FileProbe.GetEncoding(enc);
-                f.Probe.EncodingName = enc;
-                f.Probe.EncodingLabel = FileProbe.LabelOf(FileProbe.GetEncoding(enc).CodePage == 932 ? "cp932" : enc.ToLowerInvariant(), f.Probe.BomLength > 0);
+                Encoding resolved = FileProbe.GetEncoding(enc);
+                string canonical = CanonicalEncodingName(resolved, enc);
+                f.Probe.EncodingName = canonical;
+                f.Probe.EncodingLabel = FileProbe.LabelOf(canonical, f.Probe.BomLength > 0);
                 f.Probe.EncodingBasis = "利用者が指定";
                 f.Probe.EncodingConfidence = "指定";
             }
@@ -118,6 +119,18 @@ namespace Cwl
             f.Format = CsvFormatDetector.Detect(f.Path, FileProbe.GetEncoding(f.Probe.EncodingName), delim, f.Spec.HasHeader, o.ColumnAliases, o.SampleRecords);
             foreach (string w in f.Format.Warnings) f.Warnings.Add(w);
             ApplyMapping(f);
+        }
+
+        private static string CanonicalEncodingName(Encoding enc, string raw)
+        {
+            switch (enc.CodePage)
+            {
+                case 65001: return "utf-8";
+                case 1200: return "utf-16le";
+                case 1201: return "utf-16be";
+                case 932: return "cp932";
+                default: return raw.Trim().ToLowerInvariant();
+            }
         }
 
         private static void ApplyMapping(InputFile f)
@@ -196,14 +209,17 @@ namespace Cwl
             try
             {
                 store.LevelBasis.AddRange(LevelDetector.BasisNames(rules));
-                KeywordMatcher keywords = KeywordMatcher.ForPresets(rules.Presets);
-                KeywordMatcher hints = RecordEnricher.CreateHintMatcher(rules);
+                CompiledEnricherRules compiled = new CompiledEnricherRules(rules);
                 HashCollector hashes = new HashCollector();
                 progress.Begin("ファイルの確認 (ハッシュ計算・文字コード判定)", bytes);
                 for (int i = 0; i < options.Files.Count; i++)
                 {
                     InputFileSpec spec = options.Files[i];
-                    if (spec.InputTimeZone == null) spec.InputTimeZone = options.InputTimeZone;
+                    if (spec.InputTimeZone == null)
+                    {
+                        spec.InputTimeZone = options.InputTimeZone;
+                        spec.InputTimeZoneAssumed = options.InputTimeZoneAssumed;
+                    }
                     InputFile f = NewFile(spec, i);
                     store.Files.Add(f);
                     progress.Detail = f.Name;
@@ -223,7 +239,7 @@ namespace Cwl
                     try
                     {
                         if (f.IsAggregated) LoadAggregate(f, store, options, progress);
-                        else LoadLogs(f, store, options, keywords, hints, hashes, result, progress);
+                        else LoadLogs(f, store, options, compiled, hashes, result, progress);
                         VerifyUnchanged(f);
                     }
                     catch (Exception ex)
@@ -419,7 +435,9 @@ namespace Cwl
                 byte[] b = new byte[n];
                 int got = fs.Read(b, 0, n);
                 if (got <= 0) return false;
-                if (f.Probe.EncodingName == "utf-16le") return got >= 2 && b[got - 1] == 0 && (b[got - 2] == 0x0A || b[got - 2] == 0x0D);
+                int cp = FileProbe.GetEncoding(f.Probe.EncodingName).CodePage;
+                if (cp == 1200) return got >= 2 && b[got - 1] == 0 && (b[got - 2] == 0x0A || b[got - 2] == 0x0D);
+                if (cp == 1201) return got >= 2 && b[got - 2] == 0 && (b[got - 1] == 0x0A || b[got - 1] == 0x0D);
                 return b[got - 1] == 0x0A || b[got - 1] == 0x0D;
             }
         }
@@ -476,32 +494,61 @@ namespace Cwl
             if (b.Count > 0) yield return b;
         }
 
-        private static void LoadLogs(InputFile f, LogStore store, LoadOptions o, KeywordMatcher keywords, KeywordMatcher hints, HashCollector hashes, LoadResult result, ProgressState progress)
+        private sealed class ParsedBatch
         {
-            RuleSet rules = store.Rules;
+            public ParsedRecord[] Records;
+            public byte[] Payload;
+            public int[] Offsets;
+            public int[] Lengths;
+        }
+
+        private static void LoadLogs(InputFile f, LogStore store, LoadOptions o, CompiledEnricherRules compiled, HashCollector hashes, LoadResult result, ProgressState progress)
+        {
             long prev = long.MinValue;
             int batchNo = 0;
-            OrderedParallel.Run<List<RawRecord>, RecordEnricher, ParsedRecord[]>(
+            OrderedParallel.Run<List<RawRecord>, RecordEnricher, ParsedBatch>(
                 Batches(ReadRecords(f, store, o), progress, f), o.Degree,
-                delegate { RecordEnricher e = new RecordEnricher(rules, keywords, hints); e.IngestionMetric = (ushort)result.IngestionMetric; return e; },
+                delegate { RecordEnricher e = new RecordEnricher(compiled); e.IngestionMetric = (ushort)result.IngestionMetric; return e; },
                 delegate(RecordEnricher e, List<RawRecord> batch)
                 {
                     e.Bind(f);
-                    ParsedRecord[] r = new ParsedRecord[batch.Count];
-                    for (int i = 0; i < r.Length; i++) r[i] = e.Enrich(batch[i]);
+                    int count = batch.Count;
+                    ParsedRecord[] r = new ParsedRecord[count];
+                    int[] offsets = new int[count];
+                    int[] lengths = new int[count];
+                    byte[] payload = new byte[Math.Max(4096, count * 256)];
+                    int pos = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        ParsedRecord pr = e.Enrich(batch[i]);
+                        r[i] = pr;
+                        int start = pos;
+                        LogStore.SerializeRecordInto(ref payload, ref pos, pr.Raw.Fields, pr.Ids, pr.Raw.LineNo);
+                        offsets[i] = start;
+                        lengths[i] = pos - start;
+                    }
                     long amb = e.TakeAmbiguousLocalTimes();
                     if (amb > 0) System.Threading.Interlocked.Add(ref f.AmbiguousLocalTimes, amb);
-                    return r;
+                    ParsedBatch pb = new ParsedBatch();
+                    pb.Records = r;
+                    pb.Payload = payload;
+                    pb.Offsets = offsets;
+                    pb.Lengths = lengths;
+                    return pb;
                 },
-                delegate(ParsedRecord[] batch)
+                delegate(ParsedBatch pb)
                 {
+                    ParsedRecord[] batch = pb.Records;
+                    byte[] payload = pb.Payload;
+                    int[] offsets = pb.Offsets;
+                    int[] lengths = pb.Lengths;
                     for (int i = 0; i < batch.Length; i++)
                     {
                         ParsedRecord p = batch[i];
                         RecIndex ix = p.Index;
                         ix.SourceId = store.AddSource(p.Group, p.Stream, p.Container, p.Task, p.SourceBasis);
                         ix.ThreadId = store.Threads.Add(p.Thread);
-                        int seq = store.Append(ref ix, p.Raw.Fields, p.Ids, p.Raw.LineNo);
+                        int seq = store.AppendSerialized(ref ix, payload, offsets[i], lengths[i]);
                         hashes.Add(p);
                         if (p.Metrics != null)
                         {

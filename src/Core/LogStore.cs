@@ -91,6 +91,7 @@ namespace Cwl
         /// <summary>利用者が指定した分析対象の数値列: 列名 → 単位 (ms / s / us / ns / 空 = 換算しない)。</summary>
         public readonly Dictionary<string, string> MetricColumns = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public TimeZoneInfo InputTimeZone;
+        public bool InputTimeZoneAssumed;
         public string TimestampFormat;
         public EpochUnit EpochUnit = EpochUnit.Auto;
     }
@@ -155,15 +156,20 @@ namespace Cwl
         }
 
         /// <summary>表示・検索に使うメッセージ。メッセージ列がない場合は「列名=値」を連結する。</summary>
-        public string MessageOf(string[] fields)
+        public string MessageOf(string[] fields) { return MessageOf(fields, null); }
+
+        internal string MessageOf(string[] fields, Masker masker)
         {
             if (ColMessage >= 0) return ColMessage < fields.Length ? fields[ColMessage] : "";
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < fields.Length; i++)
             {
                 if (i == ColTimestamp || i == ColPtr || fields[i].Length == 0) continue;
+                string name = i < ColumnNames.Length ? ColumnNames[i] : "列" + (i + 1).ToString(CultureInfo.InvariantCulture);
+                // 連結すると値に含まれる空白を項目の境界と区別できない。提出用の本文には機密列を含めない。
+                if (masker != null && masker.IsSensitiveName(name)) continue;
                 if (sb.Length > 0) sb.Append(' ');
-                sb.Append(i < ColumnNames.Length ? ColumnNames[i] : "列" + (i + 1).ToString(CultureInfo.InvariantCulture)).Append('=').Append(fields[i]);
+                sb.Append(name).Append('=').Append(fields[i]);
             }
             return sb.ToString();
         }
@@ -217,6 +223,16 @@ namespace Cwl
         public SourceInfo Source;
         public string Thread = "";
         private string _message;
+
+        internal void SetIndex(LogStore store, int seq, RecIndex ix)
+        {
+            Seq = seq;
+            Index = ix;
+            File = store.Files[ix.FileId];
+            Source = store.Sources[ix.SourceId];
+            Thread = store.Threads[ix.ThreadId];
+            _message = null;
+        }
 
         public string Message { get { if (_message == null) _message = File.MessageOf(Fields); return _message; } }
         public LogLevel Level { get { return (LogLevel)Index.Level; } }
@@ -278,18 +294,30 @@ namespace Cwl
         public int Append(ref RecIndex ix, string[] fields, string[] ids, long lineNo)
         {
             int p = 0;
-            PutInt(ref p, fields.Length);
-            for (int i = 0; i < fields.Length; i++) PutString(ref p, fields[i]);
+            SerializeRecordInto(ref _buf, ref p, fields, ids, lineNo);
+            return AppendSerialized(ref ix, _buf, 0, p);
+        }
+
+        /// <summary>事前にシリアライズ済みのレコードを追記する (並列読み込み時のメインスレッド負荷を軽減)。</summary>
+        public int AppendSerialized(ref RecIndex ix, byte[] data, int offset, int length)
+        {
+            ix.Offset = _length;
+            ix.Length = length;
+            _writer.Write(data, offset, length);
+            _length += length;
+            return Index.Add(ix);
+        }
+
+        /// <summary>1 レコードをバイナリ形式で buf の pos 位置へ追記する。スレッドごとに専用バッファを渡して並列実行できる。</summary>
+        public static void SerializeRecordInto(ref byte[] buf, ref int p, string[] fields, string[] ids, long lineNo)
+        {
+            PutLong(ref buf, ref p, fields.Length);
+            for (int i = 0; i < fields.Length; i++) PutString(ref buf, ref p, fields[i]);
             int n = 0;
             if (ids != null) for (int i = 0; i < ids.Length; i++) if (!string.IsNullOrEmpty(ids[i])) n = i + 1;
-            PutInt(ref p, n);
-            for (int i = 0; i < n; i++) PutString(ref p, ids[i] ?? "");
-            PutLong(ref p, lineNo);
-            ix.Offset = _length;
-            ix.Length = p;
-            _writer.Write(_buf, 0, p);
-            _length += p;
-            return Index.Add(ix);
+            PutLong(ref buf, ref p, n);
+            for (int i = 0; i < n; i++) PutString(ref buf, ref p, ids[i] ?? "");
+            PutLong(ref buf, ref p, lineNo);
         }
 
         /// <summary>解析できなかった原文を保存する。</summary>
@@ -306,30 +334,79 @@ namespace Cwl
 
         public void Flush() { _writer.Flush(); }
 
-        private void Need(int p, int n)
+        private static void Need(ref byte[] buf, int p, int n)
         {
-            if (p + n <= _buf.Length) return;
-            Array.Resize(ref _buf, (int)Math.Min(int.MaxValue - 64, Math.Max((long)_buf.Length * 2, (long)p + n)));
+            if (p + n <= buf.Length) return;
+            Array.Resize(ref buf, (int)Math.Min(int.MaxValue - 64, Math.Max((long)buf.Length * 2, (long)p + n)));
         }
 
-        private void PutInt(ref int p, int v) { PutLong(ref p, v); }
-
-        private void PutLong(ref int p, long v)
+        private static void PutLong(ref byte[] buf, ref int p, long v)
         {
-            Need(p, 10);
+            Need(ref buf, p, 10);
             ulong u = (ulong)v;
-            while (u >= 0x80) { _buf[p++] = (byte)(u | 0x80); u >>= 7; }
-            _buf[p++] = (byte)u;
+            while (u >= 0x80) { buf[p++] = (byte)(u | 0x80); u >>= 7; }
+            buf[p++] = (byte)u;
         }
 
-        private void PutString(ref int p, string s)
+        private static void PutString(ref byte[] buf, ref int p, string s)
         {
-            int max = Encoding.UTF8.GetMaxByteCount(s.Length);
-            Need(p, max + 10);
-            int n = Encoding.UTF8.GetByteCount(s);
-            PutLong(ref p, n);
-            Encoding.UTF8.GetBytes(s, 0, s.Length, _buf, p);
-            p += n;
+            int slen = s.Length;
+            if (slen == 0) { Need(ref buf, p, 1); buf[p++] = 0; return; }
+            // ASCII のみの文字列を 1 パスでエンコードし、非 ASCII が現れた場合のみ UTF-8 エンコーダへ切り替える。
+            int max = Encoding.UTF8.GetMaxByteCount(slen);
+            Need(ref buf, p, max + 10);
+            int headerLen = slen < 128 ? 1 : (slen < 16384 ? 2 : (slen < 2097152 ? 3 : 4));
+            if (max < 128)
+            {
+                int start = p + 1;
+                int n = EncodeFast(s, buf, start);
+                buf[p] = (byte)n;
+                p = start + n;
+                return;
+            }
+            // ASCII 仮定で先頭からエンコードを試み、非 ASCII がなければそのまま確定する。
+            int dataStart = p + headerLen;
+            int i = 0;
+            for (; i < slen; i++)
+            {
+                char c = s[i];
+                if (c >= 0x80) break;
+                buf[dataStart + i] = (byte)c;
+            }
+            if (i == slen)
+            {
+                int hp = p;
+                PutLong(ref buf, ref hp, slen);
+                p = dataStart + slen;
+                return;
+            }
+            // 非 ASCII を含む場合: 残りのバイト数を計算せずに直接エンコードし、必要なら長さに合わせて詰める。
+            int actual = i + Encoding.UTF8.GetBytes(s, i, slen - i, buf, dataStart + i);
+            int actualHeader = VarIntLength(actual);
+            if (actualHeader != headerLen) Buffer.BlockCopy(buf, dataStart, buf, p + actualHeader, actual);
+            int hp2 = p;
+            PutLong(ref buf, ref hp2, actual);
+            p = p + actualHeader + actual;
+        }
+
+        private static int EncodeFast(string s, byte[] buf, int offset)
+        {
+            int slen = s.Length;
+            for (int i = 0; i < slen; i++)
+            {
+                char c = s[i];
+                if (c >= 0x80) return i + Encoding.UTF8.GetBytes(s, i, slen - i, buf, offset + i);
+                buf[offset + i] = (byte)c;
+            }
+            return slen;
+        }
+
+        private static int VarIntLength(int v)
+        {
+            uint u = (uint)v;
+            int n = 1;
+            while (u >= 0x80) { n++; u >>= 7; }
+            return n;
         }
 
         public Reader OpenReader() { return new Reader(this); }
@@ -338,13 +415,25 @@ namespace Cwl
         public int[] SortByTime()
         {
             int n = Count;
-            long[] keys = new long[n];
             int[] order = new int[n];
+            // 昇順の CSV や日時列のない CSV ではソートもキー配列も不要。
+            long previous = long.MinValue;
+            bool sorted = true;
+            for (int i = 0; i < n; i++)
+            {
+                order[i] = i;
+                if (!sorted) continue;
+                long t = Index[i].UtcTicks;
+                if (t == TimestampParser.Unknown) t = long.MaxValue;
+                if (t < previous) sorted = false;
+                previous = t;
+            }
+            if (sorted) return order;
+            long[] keys = new long[n];
             for (int i = 0; i < n; i++)
             {
                 long t = Index[i].UtcTicks;
                 keys[i] = t == TimestampParser.Unknown ? long.MaxValue : t;
-                order[i] = i;
             }
             Array.Sort(keys, order);
             // Array.Sort は安定ソートではないため、同一時刻の範囲を読み込み順に並べ直す。
@@ -375,6 +464,8 @@ namespace Cwl
             private readonly Dictionary<long, byte[]> _blocks = new Dictionary<long, byte[]>();
             private readonly Queue<long> _fifo = new Queue<long>();
             private readonly int _maxBlocks;
+            private long _lastBlock = -1;
+            private byte[] _lastBuf;
             private byte[] _tmp = new byte[4096];
 
             internal Reader(LogStore store)
@@ -390,18 +481,24 @@ namespace Cwl
                 while (done < count)
                 {
                     long at = offset + done;
-                    long block = at / BlockSize;
+                    long block = at >> 16;
                     byte[] b;
-                    if (!_blocks.TryGetValue(block, out b))
+                    if (block == _lastBlock) b = _lastBuf;
+                    else
                     {
-                        b = _blocks.Count >= _maxBlocks ? Evict() : new byte[BlockSize];
-                        _fs.Position = block * BlockSize;
-                        int got = 0;
-                        while (got < BlockSize) { int n = _fs.Read(b, got, BlockSize - got); if (n <= 0) break; got += n; }
-                        _blocks[block] = b;
-                        _fifo.Enqueue(block);
+                        if (!_blocks.TryGetValue(block, out b))
+                        {
+                            b = _blocks.Count >= _maxBlocks ? Evict() : new byte[BlockSize];
+                            _fs.Position = block << 16;
+                            int got = 0;
+                            while (got < BlockSize) { int n = _fs.Read(b, got, BlockSize - got); if (n <= 0) break; got += n; }
+                            _blocks[block] = b;
+                            _fifo.Enqueue(block);
+                        }
+                        _lastBlock = block;
+                        _lastBuf = b;
                     }
-                    int from = (int)(at - block * BlockSize);
+                    int from = (int)(at & (BlockSize - 1));
                     int take = Math.Min(BlockSize - from, count - done);
                     Buffer.BlockCopy(b, from, dest, done, take);
                     done += take;
@@ -411,6 +508,7 @@ namespace Cwl
             private byte[] Evict()
             {
                 long k = _fifo.Dequeue();
+                if (k == _lastBlock) { _lastBlock = -1; _lastBuf = null; }
                 byte[] b = _blocks[k];
                 _blocks.Remove(k);
                 return b;
@@ -418,26 +516,37 @@ namespace Cwl
 
             public LogRecord Read(int seq)
             {
+                LogRecord r = new LogRecord();
+                ReadInto(seq, r, true, true);
+                return r;
+            }
+
+            /// <summary>既存の LogRecord インスタンスへ読み込む。不要な識別子・行番号の復元を省ける。</summary>
+            public void ReadInto(int seq, LogRecord r, bool readIds, bool readLine)
+            {
                 RecIndex ix = _store.Index[seq];
                 if (_tmp.Length < ix.Length) _tmp = new byte[Math.Max(ix.Length, _tmp.Length * 2)];
                 ReadBytes(ix.Offset, _tmp, ix.Length);
                 int p = 0;
-                LogRecord r = new LogRecord();
-                r.Seq = seq;
-                r.Index = ix;
-                r.File = _store.Files[ix.FileId];
-                r.Source = _store.Sources[ix.SourceId];
-                r.Thread = _store.Threads[ix.ThreadId];
+                r.SetIndex(_store, seq, ix);
                 int n = (int)GetLong(ref p);
-                string[] f = new string[n];
+                string[] f = r.Fields != null && r.Fields.Length == n ? r.Fields : new string[n];
                 for (int i = 0; i < n; i++) f[i] = GetString(ref p);
                 r.Fields = f;
+                if (!readIds && !readLine) return;
                 int m = (int)GetLong(ref p);
-                string[] ids = new string[Math.Max(m, _store.Rules.IdRules.Count)];
-                for (int i = 0; i < ids.Length; i++) ids[i] = i < m ? GetString(ref p) : "";
-                r.Ids = ids;
-                r.LineNo = GetLong(ref p);
-                return r;
+                if (readIds)
+                {
+                    int idLen = Math.Max(m, _store.Rules.IdRules.Count);
+                    string[] ids = r.Ids != null && r.Ids.Length == idLen ? r.Ids : new string[idLen];
+                    for (int i = 0; i < ids.Length; i++) ids[i] = i < m ? GetString(ref p) : "";
+                    r.Ids = ids;
+                }
+                else
+                {
+                    for (int i = 0; i < m; i++) { int len = (int)GetLong(ref p); p += len; }
+                }
+                if (readLine) r.LineNo = GetLong(ref p);
             }
 
             /// <summary>識別子だけを読む。本文の文字列化を省くため Read より速い。</summary>

@@ -23,7 +23,7 @@
     { "id": "ipHost", "name": "IP アドレスを含むホスト名", "pattern": "\\bip-\\d{1,3}(?:-\\d{1,3}){3}\\b", "replacement": "ip-<IP>" },
     { "id": "ipv4", "name": "IPv4 アドレス", "pattern": "(?<![\\d.])(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d|\\.\\d)", "replacement": "<IP>" },
     { "id": "ephemeralPort", "name": "一時ポート (32768 以上)", "pattern": "(?<=<IP>):(?:3276[89]|327[7-9]\\d|32[89]\\d{2}|3[3-9]\\d{3}|[45]\\d{4}|6[0-4]\\d{3}|65[0-4]\\d{2}|655[0-2]\\d|6553[0-5])\\b", "replacement": ":<PORT>" },
-    { "id": "ipv6", "name": "IPv6 アドレス", "pattern": "(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?![0-9A-Fa-f:])", "replacement": "<IP>" },
+    { "id": "ipv6", "name": "IPv6 アドレス", "pattern": "(?<![0-9A-Fa-f:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,6}(?::[0-9A-Fa-f]{1,4}){1,6}|(?:[0-9A-Fa-f]{1,4}:){2,7}:|::1)(?![0-9A-Fa-f:.])", "replacement": "<IP>" },
     { "id": "address", "name": "メモリアドレス", "pattern": "\\b0x[0-9A-Fa-f]+\\b", "replacement": "<ADDRESS>" },
     { "id": "identityHash", "name": "Java オブジェクトのハッシュ", "pattern": "(?<=[\\w$\\]])@[0-9a-f]{5,8}\\b", "replacement": "@<HASH>" },
     { "id": "duration", "name": "時間", "pattern": "(?<![\\w.])\\d+(?:[.,]\\d+)?(?=\\s?(?:\\[ms\\]|\\[s\\]|(?:ms|msec|millis|milliseconds?|s|secs?|seconds?|us|ns|min|minutes?)\\b|ミリ秒|秒|分))", "replacement": "<DURATION>" },

@@ -46,6 +46,16 @@ namespace Cwl
             long t = clock.BucketStart(start, s.IntervalTicks);
             while (t <= end)
             {
+                // 期間の長さだけでは端の不完全な区間や夏時間の影響を数えられない。
+                // 実際に上限に達しても未集計の期間が残る場合は、次の標準間隔で作り直す。
+                if (s.Buckets.Count == maxBuckets && maxBuckets >= 2)
+                {
+                    s.Buckets.Clear();
+                    s.IntervalTicks = Suggest(s.IntervalTicks * maxBuckets, maxBuckets);
+                    s.Coarsened = true;
+                    t = clock.BucketStart(start, s.IntervalTicks);
+                    continue;
+                }
                 Bucket b = new Bucket();
                 b.Start = t;
                 long next = clock.BucketStart(t + s.IntervalTicks, s.IntervalTicks);
@@ -73,9 +83,12 @@ namespace Cwl
         public static void Finish(TimeSeries s)
         {
             long total = 0;
+            s.EmptyBuckets = s.TotalErrors = 0;
+            s.Peak = s.PeakError = null;
             foreach (Bucket b in s.Buckets)
             {
                 total += b.Total;
+                s.TotalErrors += b.Error;
                 if (b.Total == 0) s.EmptyBuckets++;
                 if (b.Total > 0 && (s.Peak == null || b.Total > s.Peak.Total)) s.Peak = b;
                 if (b.Error > 0 && (s.PeakError == null || b.Error > s.PeakError.Error)) s.PeakError = b;

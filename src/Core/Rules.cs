@@ -197,14 +197,176 @@ namespace Cwl
             int s = 0;
             ulong hit = 0;
             int[] next = _next;
+            ulong[] output = _output;
+            bool hasWide = _wide.Count > 0;
             for (int i = 0; i < text.Length; i++)
             {
                 char c = text[i];
                 if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-                s = c < 128 ? next[s * 128 + c] : (_wide.Count == 0 ? 0 : WideStep(s, c));
-                hit |= _output[s];
+                s = c < 128 ? next[(s << 7) + c] : (hasWide ? WideStep(s, c) : 0);
+                hit |= output[s];
             }
             return hit;
+        }
+    }
+
+    /// <summary>
+    /// プリセット (64 組) + ヒント (64 組) + 内蔵手掛かり (32 個) を 1 回の走査で同時に検出し、
+    /// 併せて改行・置換文字・数字・引用符の有無も返す (Aho-Corasick 法)。
+    /// 生成後は不変のため、複数スレッドで安全に共有できる。
+    /// </summary>
+    public sealed class MessageScanner
+    {
+        public struct ScanResult
+        {
+            public ulong Presets;
+            public ulong Hints;
+            public uint BuiltIn;
+            public bool HasNewline;
+            public bool HasReplacement;
+            public bool HasDigit;
+            public bool HasQuote;
+        }
+
+        private readonly int[] _next;
+        private readonly ulong[] _outPresets;
+        private readonly ulong[] _outHints;
+        private readonly uint[] _outBuiltIn;
+        private readonly Dictionary<long, int> _wide = new Dictionary<long, int>();
+        private readonly int[] _fail;
+
+        public MessageScanner(IList<string[]> presetSets, IList<string[]> hintSets, IList<string[]> builtInSets)
+        {
+            if (presetSets.Count > 64) throw new ArgumentException("プリセットは 64 組までです。");
+            if (hintSets.Count > 64) throw new ArgumentException("ヒントは 64 組までです。");
+            if (builtInSets.Count > 32) throw new ArgumentException("内蔵手掛かりは 32 組までです。");
+            List<int[]> next = new List<int[]>();
+            List<ulong> outP = new List<ulong>();
+            List<ulong> outH = new List<ulong>();
+            List<uint> outB = new List<uint>();
+            List<Dictionary<char, int>> wide = new List<Dictionary<char, int>>();
+            next.Add(NewRow()); outP.Add(0); outH.Add(0); outB.Add(0); wide.Add(null);
+
+            AddAll(presetSets, next, outP, outH, outB, wide, 0);
+            AddAll(hintSets, next, outP, outH, outB, wide, 1);
+            AddAll(builtInSets, next, outP, outH, outB, wide, 2);
+
+            int n = next.Count;
+            _fail = new int[n];
+            Queue<int> q = new Queue<int>();
+            for (int c = 0; c < 128; c++) { int t = next[0][c]; if (t < 0) next[0][c] = 0; else q.Enqueue(t); }
+            if (wide[0] != null) foreach (KeyValuePair<char, int> e in wide[0]) q.Enqueue(e.Value);
+            for (int s = 0; s < n; s++) if (wide[s] != null) foreach (KeyValuePair<char, int> e in wide[s]) _wide[((long)s << 16) | e.Key] = e.Value;
+            while (q.Count > 0)
+            {
+                int s = q.Dequeue();
+                int f = _fail[s];
+                outP[s] |= outP[f];
+                outH[s] |= outH[f];
+                outB[s] |= outB[f];
+                for (int c = 0; c < 128; c++)
+                {
+                    int t = next[s][c];
+                    if (t < 0) next[s][c] = next[f][c];
+                    else { _fail[t] = next[f][c]; q.Enqueue(t); }
+                }
+                if (wide[s] != null) foreach (KeyValuePair<char, int> e in wide[s]) { _fail[e.Value] = WideStep(f, e.Key); q.Enqueue(e.Value); }
+            }
+            _next = new int[n * 128];
+            for (int s = 0; s < n; s++) Array.Copy(next[s], 0, _next, s * 128, 128);
+            _outPresets = outP.ToArray();
+            _outHints = outH.ToArray();
+            _outBuiltIn = outB.ToArray();
+        }
+
+        private static void AddAll(IList<string[]> sets, List<int[]> next, List<ulong> outP, List<ulong> outH, List<uint> outB, List<Dictionary<char, int>> wide, int lane)
+        {
+            for (int p = 0; p < sets.Count; p++)
+            {
+                string[] list = sets[p];
+                if (list == null) continue;
+                for (int k = 0; k < list.Length; k++)
+                {
+                    string kw = list[k];
+                    if (string.IsNullOrEmpty(kw)) continue;
+                    int s = 0;
+                    for (int i = 0; i < kw.Length; i++)
+                    {
+                        char raw = kw[i];
+                        char c = raw >= 'A' && raw <= 'Z' ? (char)(raw + 32) : raw;
+                        int t = -1;
+                        if (c < 128) t = next[s][c];
+                        else if (wide[s] != null) { int w; if (wide[s].TryGetValue(c, out w)) t = w; }
+                        if (t < 0)
+                        {
+                            t = next.Count;
+                            next.Add(NewRow()); outP.Add(0); outH.Add(0); outB.Add(0); wide.Add(null);
+                            if (c < 128) next[s][c] = t;
+                            else { if (wide[s] == null) wide[s] = new Dictionary<char, int>(); wide[s][c] = t; }
+                        }
+                        s = t;
+                    }
+                    if (lane == 0) outP[s] |= 1UL << p;
+                    else if (lane == 1) outH[s] |= 1UL << p;
+                    else outB[s] |= 1U << p;
+                }
+            }
+        }
+
+        private static int[] NewRow() { int[] r = new int[128]; for (int i = 0; i < 128; i++) r[i] = -1; return r; }
+
+        private int WideStep(int s, char c)
+        {
+            while (true)
+            {
+                int t;
+                if (_wide.TryGetValue(((long)s << 16) | c, out t)) return t;
+                if (s == 0) return 0;
+                s = _fail[s];
+            }
+        }
+
+        public ScanResult Scan(string text, int bodyStart, int bodyEnd)
+        {
+            ScanResult r = new ScanResult();
+            int s = 0;
+            int[] next = _next;
+            ulong[] outP = _outPresets;
+            ulong[] outH = _outHints;
+            uint[] outB = _outBuiltIn;
+            bool hasWide = _wide.Count > 0;
+            ulong p = 0, h = 0;
+            uint b = 0;
+            bool nl = false, rep = false, dig = false, qt = false;
+            int len = text.Length;
+            for (int i = 0; i < len; i++)
+            {
+                char c = text[i];
+                if (c < 128)
+                {
+                    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                    else if (c >= '0' && c <= '9') dig = true;
+                    else if (c == '"') qt = true;
+                    else if ((c == '\n' || c == '\r') && i >= bodyStart && i < bodyEnd) nl = true;
+                    s = next[(s << 7) + c];
+                }
+                else
+                {
+                    if (c == '\uFFFD') rep = true;
+                    s = hasWide ? WideStep(s, c) : 0;
+                }
+                p |= outP[s];
+                h |= outH[s];
+                b |= outB[s];
+            }
+            r.Presets = p;
+            r.Hints = h;
+            r.BuiltIn = b;
+            r.HasNewline = nl;
+            r.HasReplacement = rep;
+            r.HasDigit = dig;
+            r.HasQuote = qt;
+            return r;
         }
     }
 

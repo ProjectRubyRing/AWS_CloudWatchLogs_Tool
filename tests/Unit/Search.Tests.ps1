@@ -44,8 +44,30 @@ Describe '検索条件' {
         Assert-Equal @(8, 9) @(Find-Logs @{ expression = 'duration > 700' }); Assert-Equal @(0, 3, 4, 6, 7) @(Find-Logs @{ expression = 'level >= WARN' }); Assert-Equal @(4) @(Find-Logs @{ expression = '[code] = C4' }); Assert-Equal @(9) @(Find-Logs @{ expression = 'duration >700 AND NOT (code = C8)' })
         Assert-Throws { Find-Logs @{ expression = 'nothing >= 5' } } '列名または項目名がありません'; Assert-Throws { Find-Logs @{ expression = 'duration > AND x' } } '値がありません'; Assert-Equal 0 @(Find-Logs @{ expression = '">="' }).Count
     }
+    It '単純検索でも指定した列が存在しなければエラーにする' {
+        Assert-Throws { Find-Logs @{ pattern = 'ERROR'; field = 'nothing' } } 'nothing.*見つかりません'
+    }
+    It '索引で判定できる検索と除外を組み合わせても、出現回数と除外理由を保持する' {
+        $ex = @{ rules = @(@{ type = 'expression'; value = 'level=WARN OR record=7' }, @{ field = 'file'; type = 'endsWith'; value = 'other.csv' }) }
+        Assert-Equal @(0, 3, 7) (Find-Logs @{ expression = 'level>=WARN AND file~"search" AND NOT record>9' } @{ exclude = $ex })
+        Assert-Equal 5 $state.Filter.Terms[0].Occurrences
+        Assert-Equal 2 $state.Filter.Rules[0].Applied
+        Assert-Equal @(3, 6) (Find-Logs @{ expression = 'level=ERROR AND message:multi OR line=10' })
+    }
     It 'ログレベルの大小比較' { Assert-Equal @(0, 3, 4, 6, 7) (Find-Logs @{ expression = 'level>=WARN' }) }
     It '列名でない「a=b」やパスは文字列として検索する' { Assert-Equal @(8) (Find-Logs @{ expression = 'path=/var/log/app' }); Assert-Equal @(8) (Find-Logs @{ expression = '/var/log' }) }
+    It 'json.キー で入れ子 JSON や前置テキスト付き JSON を検索できる' {
+        $m1 = '{"log":"{\"code\":\"E500\",\"nested\":{\"k\":\"v1\"}}"}'
+        $m2 = 'INFO [ctx={bad}] payload={"code":"E503"}'
+        $jp = Write-TestFile (Join-Path $dir 'json-search.csv') ("@timestamp,@message${n}2026-12-26 01:00:00,""{0}""${n}2026-12-26 01:00:01,""{1}""" -f $m1.Replace('"', '""'), $m2.Replace('"', '""'))
+        $js = Invoke-TestAnalysis $jp @{ search = @{ expression = 'json.code=E500 OR json.code=E503' } }
+        try {
+            Assert-Equal @(0, 1) @([Cwl.FilterEngine]::View($js.Load, 'displayed'))
+            $js2 = New-CwlSession (Get-CwlConfig -Override @{ search = @{ expression = 'json.nested.k=v1' } })
+            $js2.Rules = $js.Rules; $js2.Load = $js.Load; Invoke-CwlFilter $js2
+            Assert-Equal @(0) @([Cwl.FilterEngine]::View($js2.Load, 'displayed'))
+        } finally { Close-CwlSession $js }
+    }
     It '条件一覧: 組の中は OR、組の間は AND、NOT と一時無効' {
         $c = @(@{ group = 1; value = 'ERROR' }, @{ group = 1; value = 'WARN' }, @{ group = 2; value = 'Timeout' }, @{ group = 3; value = 'java'; not = $true }, @{ group = 4; value = 'zzz'; enabled = $false })
         Assert-Equal @(0, 2, 4) (Find-Logs @{ conditions = $c }); Assert-Equal @(0, 2, 3, 4) (Find-Logs @{ conditions = $c[0..2] })
@@ -114,6 +136,9 @@ Describe '日時範囲の境界' {
     It 'オフセットのない指定は JST とみなす' { Assert-Equal @(0, 1) (& $t '2026-12-26 10:00:00' '2026-12-26 10:00:01') }
     It '表示を UTC に切り替えると、指定も UTC とみなす' { Assert-Equal @(0, 1) @(Find-Logs @{} @{ display = @{ timeZone = 'UTC' }; time = @{ start = '2026-12-26 01:00:00'; end = '2026-12-26 01:00:01' } }) }
     It '日付だけの指定は終日' { Assert-Equal 10 (& $t '2026-12-26' '2026-12-26').Count; Assert-Equal 0 (& $t '2026-12-25' '2026-12-25').Count }
+    It '日付だけの終了指定と毎日の終了時刻の境界を区別する' {
+        Assert-Equal @(0, 1) @(Find-Logs @{} @{ time = @{ end = '2026-12-26'; timeOfDayEnd = '10:00:02'; endInclusive = $false } })
+    }
     It '時刻だけの条件・日をまたぐ時間帯' { Assert-Equal @(0, 1, 2) @(Find-Logs @{} @{ time = @{ timeOfDayStart = '10:00'; timeOfDayEnd = '10:00:02' } }); Assert-Equal 10 @(Find-Logs @{} @{ time = @{ timeOfDayStart = '22:00'; timeOfDayEnd = '10:30' } }).Count; Assert-Equal 0 @(Find-Logs @{} @{ time = @{ timeOfDayStart = '22:00'; timeOfDayEnd = '09:59' } }).Count }
 }
 Close-CwlSession $base

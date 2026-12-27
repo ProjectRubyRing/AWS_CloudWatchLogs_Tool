@@ -62,7 +62,7 @@ namespace Cwl
             return sb.ToString();
         }
 
-        private static string Quote(string f) { return Regex.IsMatch(f, @"^[^\s:=<>~^$!()""]+$") ? f : "[" + f + "]"; }
+        private static string Quote(string f) { return !f.StartsWith("/", StringComparison.Ordinal) && Regex.IsMatch(f, @"^[^\s:=<>~^$!()""\[\]]+$") ? f : "[" + f + "]"; }
 
         public static string ModeLabel(MatchMode m)
         {
@@ -604,6 +604,24 @@ namespace Cwl
         public bool TimedOut;
         public SearchTerm Term { get { return _t; } }
 
+        // 既定では本文を読む。索引・出所・ファイル情報だけで判定できる項目に限って省略する。
+        internal bool RequiresPayload
+        {
+            get
+            {
+                switch (_src)
+                {
+                    case Source.Level: case Source.Stream: case Source.Group: case Source.Container:
+                    case Source.Task: case Source.Thread: case Source.File: case Source.Label:
+                    case Source.Status: case Source.Record: return false;
+                    default: return true;
+                }
+            }
+        }
+
+        internal bool RequiresIds { get { return _src == Source.Id; } }
+        internal bool RequiresLine { get { return _src == Source.Line; } }
+
         public TermMatcher(SearchTerm t, LogStore store, int timeoutMs)
         {
             _t = t;
@@ -684,14 +702,73 @@ namespace Cwl
             }
         }
 
-        private int CountJson(LogRecord r)
+        /// <summary>1 回以上一致するかどうかを返す (出現回数が不要な除外条件向け。最初の一致で打ち切る)。</summary>
+        public bool Matches(LogRecord r)
+        {
+            TimedOut = false;
+            switch (_src)
+            {
+                case Source.AllColumns:
+                    for (int i = 0; i < r.Fields.Length; i++) if (MatchesIn(r.Fields[i])) return true;
+                    return false;
+                case Source.Column:
+                    int c = _cols[r.Index.FileId];
+                    return c >= 0 && c < r.Fields.Length && MatchesIn(r.Fields[c]);
+                case Source.Message: return MatchesIn(r.Message);
+                case Source.Level: return CountLevel(r.Level) > 0;
+                case Source.Stream: return MatchesIn(r.Source.Stream);
+                case Source.Group: return MatchesIn(r.Source.Group);
+                case Source.Container: return MatchesIn(r.Source.Container);
+                case Source.Task: return MatchesIn(r.Source.Task);
+                case Source.Thread: return MatchesIn(r.Thread);
+                case Source.File: return MatchesIn(r.File.Name);
+                case Source.Label: return MatchesIn(r.File.Label);
+                case Source.Status: return r.Index.HttpStatus != 0 && MatchesIn(r.Index.HttpStatus.ToString(CultureInfo.InvariantCulture));
+                case Source.Record: return MatchesIn(r.Index.RecordNo.ToString(CultureInfo.InvariantCulture));
+                case Source.Line: return MatchesIn(r.LineNo.ToString(CultureInfo.InvariantCulture));
+                case Source.Id: return MatchesIn(r.Ids[_id]);
+                default: return MatchesJson(r);
+            }
+        }
+
+        private bool ParseJson(LogRecord r)
         {
             string m = r.Message;
-            int b = m.IndexOf('{');
-            if (b < 0 || !_json.TryParse(m, b)) return 0;
+            if (string.IsNullOrEmpty(m)) return false;
+            if ((r.Index.Flags & RecFlags.Json) != 0)
+            {
+                int s = 0;
+                while (s < m.Length && char.IsWhiteSpace(m[s])) s++;
+                if (_json.TryParseWhole(m, s)) { _json.ExpandNested(); return true; }
+            }
+            int b = m.IndexOf("{\"", StringComparison.Ordinal);
+            for (int tries = 0; b >= 0 && tries < 8; tries++)
+            {
+                if (_json.TryParse(m, b)) { _json.ExpandNested(); return true; }
+                b = m.IndexOf("{\"", b + 2, StringComparison.Ordinal);
+            }
+            b = m.IndexOf('{');
+            for (int tries = 0; b >= 0 && tries < 8; tries++)
+            {
+                if (_json.TryParse(m, b)) { _json.ExpandNested(); return true; }
+                b = m.IndexOf('{', b + 1);
+            }
+            return false;
+        }
+
+        private int CountJson(LogRecord r)
+        {
+            if (!ParseJson(r)) return 0;
             int n = 0;
             for (int i = 0; i < _json.Fields.Count; i++) if (string.Equals(_json.Fields[i].Key, _jsonKey, StringComparison.OrdinalIgnoreCase)) n += CountIn(_json.Fields[i].Value);
             return n;
+        }
+
+        private bool MatchesJson(LogRecord r)
+        {
+            if (!ParseJson(r)) return false;
+            for (int i = 0; i < _json.Fields.Count; i++) if (string.Equals(_json.Fields[i].Key, _jsonKey, StringComparison.OrdinalIgnoreCase) && MatchesIn(_json.Fields[i].Value)) return true;
+            return false;
         }
 
         private int CountLevel(LogLevel lv)
@@ -702,7 +779,30 @@ namespace Cwl
                 case MatchMode.GreaterOrEqual: return lv != LogLevel.UNKNOWN && lv >= _level ? 1 : 0;
                 case MatchMode.Less: return lv != LogLevel.UNKNOWN && lv < _level ? 1 : 0;
                 case MatchMode.LessOrEqual: return lv != LogLevel.UNKNOWN && lv <= _level ? 1 : 0;
-                default: return CountIn(lv.ToString());
+                default: return CountIn(Levels.Name((int)lv));
+            }
+        }
+
+        private bool MatchesIn(string s)
+        {
+            if (s == null) return false;
+            switch (_t.Mode)
+            {
+                case MatchMode.Contains:
+                    return s.Length > 0 && _t.Value.Length > 0 && s.IndexOf(_t.Value, _cmp) >= 0;
+                case MatchMode.Equal: return string.Equals(s, _t.Value, _cmp) || (s.Length > 0 && string.Equals(s.TrimEnd('\r', '\n'), _t.Value, _cmp));
+                case MatchMode.StartsWith: return s.StartsWith(_t.Value, _cmp);
+                case MatchMode.EndsWith: return s.EndsWith(_t.Value, _cmp) || s.TrimEnd('\r', '\n').EndsWith(_t.Value, _cmp);
+                case MatchMode.Regex:
+                    try { return _r.IsMatch(s); }
+                    catch (RegexMatchTimeoutException) { TimedOut = true; return false; }
+                default:
+                    double v;
+                    if (!double.TryParse(s.Trim(), NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out v)) return false;
+                    if (_t.Mode == MatchMode.Greater) return v > _number;
+                    if (_t.Mode == MatchMode.GreaterOrEqual) return v >= _number;
+                    if (_t.Mode == MatchMode.Less) return v < _number;
+                    return v <= _number;
             }
         }
 
@@ -712,7 +812,7 @@ namespace Cwl
             switch (_t.Mode)
             {
                 case MatchMode.Contains:
-                    if (s.Length == 0) return 0;
+                    if (s.Length == 0 || _t.Value.Length == 0) return 0;
                     int n = 0, i = 0;
                     while ((i = s.IndexOf(_t.Value, i, _cmp)) >= 0) { n++; i += _t.Value.Length; if (i >= s.Length) break; }
                     return n;

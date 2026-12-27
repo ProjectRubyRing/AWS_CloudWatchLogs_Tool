@@ -197,6 +197,41 @@ namespace Cwl
         /// <summary>利用者向けの文章 (所見など)。マスキングだけを行う。</summary>
         public string Mask(string s) { return _masker == null ? s : _masker.Mask(s); }
 
+        public string MaskExcerpt(int seq, string text) { return _masker == null ? text : _masker.MaskExcerpt(_load, seq, text); }
+
+        /// <summary>抜粋のマスキングとセル安全化を 1 回で行う (二重マスキングを防ぐ)。</summary>
+        public string CellExcerpt(int seq, string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            return Finish(MaskExcerpt(seq, text));
+        }
+
+        public string CellExcerpt(int seq, string text, int maxChars, bool firstLine)
+        {
+            return CellExcerpt(seq, text, maxChars, firstLine, null, null);
+        }
+
+        public string CellExcerpt(int seq, string text, int maxChars, bool firstLine, string prefix, string suffix)
+        {
+            if (string.IsNullOrEmpty(text) && string.IsNullOrEmpty(prefix) && string.IsNullOrEmpty(suffix)) return null;
+            string s = string.IsNullOrEmpty(text) ? "" : MaskExcerpt(seq, text);
+            if (firstLine) s = Text.FirstLine(s);
+            if (maxChars > 0) s = Text.Ellipsis(s, maxChars);
+            if (!string.IsNullOrEmpty(prefix)) s = prefix + s;
+            if (!string.IsNullOrEmpty(suffix)) s = s + suffix;
+            return Finish(s);
+        }
+
+        // 元のレコードは検索・集計にも使うため、出力用の本文だけを組み直す。
+        private string MessageForOutput(LogRecord r)
+        {
+            if (_masker == null) return r.Message;
+            int i = r.File.ColMessage;
+            if (i < 0) return r.File.MessageOf(r.Fields, _masker);
+            string name = r.File.ColumnNames[i];
+            return _masker.IsSensitiveName(name) ? _masker.MaskField(name, r.Message) : r.Message;
+        }
+
         private string LongCell(string s, string origin, LogRecord r, ParseIssue issue, string column, int field)
         {
             if (string.IsNullOrEmpty(s)) return null;
@@ -223,6 +258,13 @@ namespace Cwl
             }
             if (CellText.IsRisky(t)) { GuardedCells++; return "'" + t; }
             return t;
+        }
+
+        /// <summary>長文への参照番号と掲載内容はブックごとに管理する。</summary>
+        public void BeginWorkbook()
+        {
+            _longMap.Clear();
+            LongTexts.Clear();
         }
 
         public LogRecord Record(int seq) { return _reader.Read(seq); }
@@ -276,9 +318,9 @@ namespace Cwl
                 case "seq": return (double)(r.Seq + 1);
                 case "time": return r.HasTime ? (object)_clock.ToLocal(r.Index.UtcTicks).ToOADate() : null;
                 case "timeText": return Cell(r.TimestampText);
-                case "level": return r.Level.ToString();
+                case "level": return Levels.Name(r.Index.Level);
                 case "basis": return _load.Store.LevelBasis[r.Index.LevelBasis];
-                case "message": return LongCell(r.Message, "ログ", r, null, "メッセージ", -1);
+                case "message": return LongCell(MessageForOutput(r), "ログ", r, null, "メッセージ", -1);
                 case "group": return Cell(r.Source.Group);
                 case "stream": return Cell(r.Source.Stream);
                 case "container": return Cell(r.Source.Container);
@@ -335,7 +377,7 @@ namespace Cwl
         {
             string s;
             if (t.Issue != null) s = RawOf(t.Issue);
-            else { LogRecord r = _reader.Read(t.Seq); s = t.Field >= 0 ? r.Fields[t.Field] : r.Message; }
+            else { LogRecord r = _reader.Read(t.Seq); s = t.Field >= 0 ? r.Fields[t.Field] : MessageForOutput(r); }
             s = CellText.Normalize(Hide(s, t.Column, t.Field).TrimEnd('\r', '\n'));
             List<string> parts = new List<string>();
             int i = 0;
@@ -379,41 +421,60 @@ namespace Cwl
         /// </summary>
         public long WriteCsv(string path, IList<int> seqs, string[] columns, string[] headers, ProgressState progress)
         {
-            using (StreamWriter w = new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 20), new UTF8Encoding(true)))
+            if (progress != null) progress.ThrowIfCancelled();
+            string temp = Path.Combine(Path.GetDirectoryName(path), Path.GetRandomFileName());
+            FileStream stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20);
+            try
             {
-                w.NewLine = "\r\n";
-                for (int c = 0; c < headers.Length; c++) { if (c > 0) w.Write(','); w.Write(Quote(headers[c])); }
-                w.WriteLine();
-                for (int i = 0; i < seqs.Count; i++)
-                {
-                    if ((i & 4095) == 0 && progress != null) { progress.ThrowIfCancelled(); progress.Report(i); }
-                    LogRecord r = _reader.Read(seqs[i]);
-                    for (int c = 0; c < columns.Length; c++)
-                    {
-                        if (c > 0) w.Write(',');
-                        string v;
-                        if (columns[c] == "time") v = r.HasTime ? _clock.ToLocal(r.Index.UtcTicks).ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture) : "";
-                        else if (columns[c] == "message") v = CsvSafe(r.Message);
-                        else if (columns[c].StartsWith("col:", StringComparison.Ordinal)) { int k = r.File.FindColumn(columns[c].Substring(4)); v = k >= 0 && k < r.Fields.Length ? CellText.Guard(Hide(r.Fields[k], columns[c].Substring(4), k)) : ""; }
-                        else
-                        {
-                            object o = Value(r, columns[c], i + 1);
-                            v = o == null ? "" : (o is double ? ((double)o).ToString("0", CultureInfo.InvariantCulture) : (string)o);
-                        }
-                        w.Write(Quote(v));
-                    }
-                    w.WriteLine();
-                }
+                using (stream)
+                using (StreamWriter w = new StreamWriter(stream, new UTF8Encoding(true)))
+                    WriteCsvRows(w, seqs, columns, headers, progress);
+                if (progress != null) progress.ThrowIfCancelled();
+                File.Move(temp, path);
+            }
+            catch
+            {
+                File.Delete(temp);
+                throw;
             }
             return seqs.Count;
         }
 
+        private void WriteCsvRows(StreamWriter w, IList<int> seqs, string[] columns, string[] headers, ProgressState progress)
+        {
+            w.NewLine = "\r\n";
+            for (int c = 0; c < headers.Length; c++) { if (c > 0) w.Write(','); w.Write(Quote(CsvSafe(headers[c]))); }
+            w.WriteLine();
+            for (int i = 0; i < seqs.Count; i++)
+            {
+                if ((i & 4095) == 0 && progress != null) { progress.ThrowIfCancelled(); progress.Report(i); }
+                LogRecord r = _reader.Read(seqs[i]);
+                for (int c = 0; c < columns.Length; c++)
+                {
+                    if (c > 0) w.Write(',');
+                    string v;
+                    if (columns[c] == "time") v = r.HasTime ? _clock.ToLocal(r.Index.UtcTicks).ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture) : "";
+                    else if (columns[c] == "message") v = CsvSafe(MessageForOutput(r));
+                    else if (columns[c].StartsWith("col:", StringComparison.Ordinal)) { int k = r.File.FindColumn(columns[c].Substring(4)); v = k >= 0 && k < r.Fields.Length ? CellText.Guard(Hide(r.Fields[k], columns[c].Substring(4), k)) : ""; }
+                    else
+                    {
+                        object o = Value(r, columns[c], i + 1);
+                        v = o == null ? "" : (o is double ? ((double)o).ToString("0", CultureInfo.InvariantCulture) : (string)o);
+                    }
+                    w.Write(Quote(v));
+                }
+                w.WriteLine();
+            }
+        }
+
         private string CsvSafe(string s) { return CellText.Guard(_masker == null ? s : _masker.Mask(s)); }
+
+        private static readonly char[] CsvSpecial = { ',', '"', '\r', '\n' };
 
         private static string Quote(string s)
         {
             if (s == null) return "";
-            if (s.IndexOfAny(new[] { ',', '"', '\r', '\n' }) < 0) return s;
+            if (s.IndexOfAny(CsvSpecial) < 0) return s;
             return "\"" + s.Replace("\"", "\"\"") + "\"";
         }
 

@@ -21,6 +21,7 @@ $runs = [ordered]@{
     badjson  = @('Start-CLI.bat', "-ConfigPath ""$dir\broken.json"" -InputPath ""$in""")
     config   = @('Start-CLI.bat', "-ConfigPath ""$dir\job.json"" -InputPath ""$in\ログ 1.csv,$dir\bad.csv"" -OutputPath ""$dir\o6"" -ExcludeLevel DEBUG,TRACE -Title 引数の表題")
     toolong  = @('Start-CLI.bat', "-InputPath ""$in"" -OutputPath ""$deep"" -Csv")
+    conflict = @('Start-CLI.bat', '-CheckExcel -NoExcel')
     version  = @('Start.bat', '-Version')
     badguiarg = @('Start.bat', '-NoSuchParameter')
 }
@@ -46,6 +47,11 @@ Describe 'CLI の実行' {
     It '入力ファイルを変更しない' { Assert-Equal $hash (Get-FileHash -LiteralPath (Join-Path $in 'ログ 1.csv')).Hash }
     It '解析できないレコードがある場合は部分成功 (3)。-Quiet では標準出力に何も出さない' { Assert-Equal 3 $result.partial.Code $result.partial.Err; Assert-Equal '' $result.partial.Out.Trim() }
     It '入力・条件・設定の誤りは 2 とし、日本語で理由を示す' { foreach ($k in @('nofile', 'なし\.csv'), @('badregex', '正規表現'), @('badtime', '開始日時'), @('badjson', 'broken\.json')) { Assert-Equal 2 $result[$k[0]].Code $k[0]; Assert-Match $k[1] $result[$k[0]].Err } }
+    It 'Excel 起動診断と起動禁止の同時指定は、入力を読み込まずに終了コード 2 で拒否する' {
+        Assert-Equal 2 $result.conflict.Code
+        Assert-Match 'CheckExcel.*NoExcel' $result.conflict.Err
+        Assert-Equal '' $result.conflict.Out.Trim()
+    }
     It '条件の誤りは、ファイルを読み込む前に知らせる' { Assert-True ($result.badregex.Out -notmatch '読み込み中') $result.badregex.Out }
     It '設定ファイルと引数を併用でき、引数を優先する。カンマ区切りの複数指定も受け付ける' {
         $r = $result.config; Assert-Equal 3 $r.Code $r.Err; $m = Read-CwlJson @(Get-ChildItem -LiteralPath "$dir\o6" -Filter '*.run.json')[0].FullName; Assert-Equal 2 @($m.inputs).Count; Assert-Equal ([long]0) $m.counts.matched; Assert-Equal 2 @($m.conditions.excludes).Count; Assert-Equal 1 @(Get-ChildItem -LiteralPath "$dir\o6" -Filter '*.csv').Count '0 件でも見出しだけの CSV を出力すること'

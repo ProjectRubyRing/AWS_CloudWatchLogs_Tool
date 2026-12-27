@@ -75,7 +75,7 @@ function Merge-CwlConfig {
         $isList = $current -is [Collections.IList] -and $current -isnot [string]
         if ($isList) { $Base[[string]$key] = Copy-CwlValue @($value); continue }
         if ($current -is [bool] -and $value -isnot [bool]) { throw (New-Object Cwl.CwlException 'CONFIG', "設定項目「$name」には true または false を指定してください (指定値: $value)。") }
-        if (($current -is [long] -or $current -is [double]) -and $value -isnot [long] -and $value -isnot [double] -and $value -isnot [int]) { throw (New-Object Cwl.CwlException 'CONFIG', "設定項目「$name」には数値を指定してください (指定値: $value)。") }
+        if (($current -is [long] -or $current -is [double]) -and ($value -isnot [ValueType] -or $value -is [bool])) { throw (New-Object Cwl.CwlException 'CONFIG', "設定項目「$name」には数値を指定してください (指定値: $value)。") }
         if ($current -is [string] -and $null -eq $value) { $value = '' }
         if ($current -is [string] -and ($value -is [Collections.IDictionary] -or ($value -is [Collections.IList] -and $value -isnot [string]))) { throw (New-Object Cwl.CwlException 'CONFIG', "設定項目「$name」には文字列を指定してください。") }
         $Base[[string]$key] = $value
@@ -103,7 +103,12 @@ function Assert-CwlConfig {
         if ($Allowed -notcontains ([string]$Value).ToLowerInvariant()) { throw (New-Object Cwl.CwlException 'CONFIG', "設定項目「$Name」の値「$Value」は指定できません。指定できる値: $($Allowed -join ' / ')") }
     }
     function Range([string]$Name, $Value, [double]$Min, [double]$Max) {
-        if ([double]$Value -lt $Min -or [double]$Value -gt $Max) { throw (New-Object Cwl.CwlException 'CONFIG', "設定項目「$Name」の値 $Value は範囲外です ($Min ～ $Max)。") }
+        $v = [double]$Value
+        if ([double]::IsNaN($v) -or [double]::IsInfinity($v) -or $v -lt $Min -or $v -gt $Max) { throw (New-Object Cwl.CwlException 'CONFIG', "設定項目「$Name」の値 $Value は範囲外です ($Min ～ $Max)。") }
+    }
+    function CountRange([string]$Name, $Value, [int]$Min, [int]$Max = [int]::MaxValue) {
+        Range $Name $Value $Min $Max
+        if ([double]$Value % 1 -ne 0) { throw (New-Object Cwl.CwlException 'CONFIG', "設定項目「$Name」には整数を指定してください。") }
     }
     Check 'input.fieldCountPolicy' $Config.input.fieldCountPolicy @('error', 'lenient')
     Check 'input.labelBy' $Config.input.labelBy @('file', 'folder')
@@ -116,19 +121,33 @@ function Assert-CwlConfig {
     Check 'search.betweenGroups' $Config.search.betweenGroups @('and', 'or')
     Check 'excel.overflow' $Config.excel.overflow @('files', 'csv')
     foreach ($k in $Config.excel.sheets.Keys) { Check "excel.sheets.$k" $Config.excel.sheets[$k] @('show', 'hide', 'omit') }
-    Range 'excel.maxRowsPerSheet' $Config.excel.maxRowsPerSheet 100 1048000
-    Range 'excel.maxRowsPerWorkbook' $Config.excel.maxRowsPerWorkbook 100 5000000
-    Range 'excel.cellLimit' $Config.excel.cellLimit 200 32766
+    CountRange 'excel.maxRowsPerSheet' $Config.excel.maxRowsPerSheet 100 1048000
+    CountRange 'excel.maxRowsPerWorkbook' $Config.excel.maxRowsPerWorkbook 100 5000000
+    CountRange 'excel.cellLimit' $Config.excel.cellLimit 200 32766
     Range 'analysis.intervalSeconds' $Config.analysis.intervalSeconds 0 31536000
     if ([double]$Config.analysis.intervalSeconds % 1 -ne 0) { throw (New-Object Cwl.CwlException 'CONFIG', "集計間隔は 1 秒単位で指定してください (指定値: $($Config.analysis.intervalSeconds) 秒)。") }
     foreach ($k in $Config.metricThresholds.Keys) { if ($Config.metricThresholds[$k] -isnot [ValueType] -or $Config.metricThresholds[$k] -is [bool]) { throw (New-Object Cwl.CwlException 'CONFIG', "設定項目「metricThresholds.$k」には数値を指定してください。") }; Range "metricThresholds.$k" $Config.metricThresholds[$k] 0 1e12 }
-    Range 'analysis.maxBuckets' $Config.analysis.maxBuckets 10 500000
-    Range 'search.regexTimeoutMs' $Config.search.regexTimeoutMs 10 60000
-    Range 'search.maxRegexTimeouts' $Config.search.maxRegexTimeouts 1 100000
-    Range 'input.maxRecordChars' $Config.input.maxRecordChars 1024 268435456
-    Range 'anomaly.movingWindow' $Config.anomaly.movingWindow 2 1000
-    Range 'anomaly.minBuckets' $Config.anomaly.minBuckets 4 100000
-    Range 'performance.degreeOfParallelism' $Config.performance.degreeOfParallelism 0 64
+    CountRange 'analysis.maxBuckets' $Config.analysis.maxBuckets 10 500000
+    CountRange 'analysis.topErrors' $Config.analysis.topErrors 1
+    CountRange 'analysis.topExceptions' $Config.analysis.topExceptions 0
+    CountRange 'analysis.slowRecords' $Config.analysis.slowRecords 0
+    CountRange 'anomaly.minCount' $Config.anomaly.minCount 1
+    CountRange 'anomaly.maxGaps' $Config.anomaly.maxGaps 1
+    CountRange 'correlation.groups' $Config.correlation.groups 0
+    CountRange 'correlation.recordsPerGroup' $Config.correlation.recordsPerGroup 0
+    Range 'anomaly.concentrationShare' $Config.anomaly.concentrationShare 0 1
+    Range 'anomaly.errorRateThreshold' $Config.anomaly.errorRateThreshold 0 100
+    Range 'anomaly.errorCountThreshold' $Config.anomaly.errorCountThreshold 0 ([int]::MaxValue)
+    Range 'analysis.continuationGapSeconds' $Config.analysis.continuationGapSeconds 0 ([TimeSpan]::MaxValue.TotalSeconds - 1)
+    Range 'correlation.windowSeconds' $Config.correlation.windowSeconds 0 ([DateTime]::MaxValue.Ticks / [TimeSpan]::TicksPerSecond)
+    foreach ($k in 'gapMinSeconds', 'gapFactor', 'zScore', 'iqrFactor', 'movingRatio') { Range "anomaly.$k" $Config.anomaly[$k] 0 ([double]::MaxValue) }
+    CountRange 'search.regexTimeoutMs' $Config.search.regexTimeoutMs 10 60000
+    CountRange 'search.maxRegexTimeouts' $Config.search.maxRegexTimeouts 1 100000
+    CountRange 'input.maxRecordChars' $Config.input.maxRecordChars 1024 268435456
+    CountRange 'anomaly.movingWindow' $Config.anomaly.movingWindow 2 1000
+    CountRange 'anomaly.minBuckets' $Config.anomaly.minBuckets 4 100000
+    CountRange 'performance.degreeOfParallelism' $Config.performance.degreeOfParallelism 0 64
+    CountRange 'logging.keepDays' $Config.logging.keepDays 0 36500
 }
 
 function Resolve-CwlTimeZone {
@@ -139,10 +158,10 @@ function Resolve-CwlTimeZone {
     if ($key -eq 'UTC') { return [TimeZoneInfo]::Utc }
     $m = [regex]::Match($key, '^(?:UTC|GMT)?\s*(?<s>[+-])(?<h>\d{1,2})(?::?(?<m>\d{2}))?$', 'IgnoreCase')
     if ($m.Success) {
-        $minutes = [int]$m.Groups['h'].Value * 60
-        if ($m.Groups['m'].Success) { $minutes += [int]$m.Groups['m'].Value }
+        $minPart = if ($m.Groups['m'].Success) { [int]$m.Groups['m'].Value } else { 0 }
+        $minutes = [int]$m.Groups['h'].Value * 60 + $minPart
         if ($m.Groups['s'].Value -eq '-') { $minutes = - $minutes }
-        if ([Math]::Abs($minutes) -le 840) {
+        if ($minPart -lt 60 -and [Math]::Abs($minutes) -le 840) {
             $name = 'UTC{0}{1:00}:{2:00}' -f $m.Groups['s'].Value, [Math]::Floor([Math]::Abs($minutes) / 60), ([Math]::Abs($minutes) % 60)
             return [TimeZoneInfo]::CreateCustomTimeZone($name, [TimeSpan]::FromMinutes($minutes), $name, $name)
         }
@@ -162,9 +181,12 @@ function ConvertTo-CwlTicks {
     if (-not $parser.TryParse($Text, [ref]$ticks, [ref]$kind, [ref]$reason)) { throw (New-Object Cwl.CwlException 'TIME', "$Name「$Text」を解釈できません: $reason") }
     if ($End -and $Text.Trim() -match '^(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{8}|\d{4}年\d{1,2}月\d{1,2}日)$') {
         $clock = New-Object Cwl.DisplayClock $Zone
-        $local = $clock.ToLocal($ticks).Date.AddDays(1)
-        [long]$next = 0
-        if ($parser.TryParse($local.ToString('yyyy-MM-dd HH:mm:ss'), [ref]$next, [ref]$kind, [ref]$reason)) { return $next - 1 }
+        $date = $clock.ToLocal($ticks).Date
+        if ($date -lt [DateTime]::MaxValue.Date) {
+            $local = $date.AddDays(1)
+            [long]$next = 0
+            if ($parser.TryParse($local.ToString('yyyy-MM-dd HH:mm:ss'), [ref]$next, [ref]$kind, [ref]$reason)) { return $next - 1 }
+        }
     }
     return $ticks
 }

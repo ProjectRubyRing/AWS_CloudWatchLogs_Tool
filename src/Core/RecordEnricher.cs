@@ -44,6 +44,89 @@ namespace Cwl
         public int BodyStart;
     }
 
+    /// <summary>ログレベル判定規則の定義 (不変)。正規表現は初回使用時に 1 度だけコンパイルして全ワーカーで共有する。</summary>
+    public sealed class CompiledLevelDetector
+    {
+        internal sealed class Format { public string Pattern; public RegexOptions Options; public byte Basis; public byte Gate; public bool Telegraf; public LogLevel Fixed; public bool UseFixed; public Regex Compiled; }
+
+        private static readonly object BuiltInLock = new object();
+        private static readonly Dictionary<int, Format[]> BuiltInCache = new Dictionary<int, Format[]>();
+        private static readonly Dictionary<int, Regex> KvCache = new Dictionary<int, Regex>();
+
+        internal readonly Format[] Formats;
+        internal readonly TimeSpan Timeout;
+        private readonly int _timeoutMs;
+        private Regex _kv;
+
+        public CompiledLevelDetector(RuleSet rules)
+        {
+            _timeoutMs = rules.RegexTimeoutMs;
+            Timeout = TimeSpan.FromMilliseconds(_timeoutMs);
+            Format[] builtIn = GetBuiltIn(_timeoutMs);
+            List<Format> list = new List<Format>(rules.LevelRules.Count + builtIn.Length);
+            // 利用者定義ルールを組み込みの書式より先に評価する。
+            for (int i = 0; i < rules.LevelRules.Count; i++)
+            {
+                LevelRule r = rules.LevelRules[i];
+                Format f = new Format();
+                f.Pattern = r.Pattern;
+                f.Options = RegexOptions.CultureInvariant | RegexOptions.Compiled | (r.IgnoreCase ? RegexOptions.IgnoreCase : RegexOptions.None);
+                f.Basis = (byte)(4 + LevelDetector.BuiltInCount + i);
+                f.Gate = 0;
+                if (r.FixedLevel.Length > 0)
+                {
+                    LogLevel lv;
+                    if (!Levels.TryParse(r.FixedLevel, out lv) && !string.Equals(r.FixedLevel, "UNKNOWN", StringComparison.OrdinalIgnoreCase)) throw new CwlException("CONFIG", "ログレベル規則「" + r.Name + "」の level「" + r.FixedLevel + "」は使用できません。");
+                    f.UseFixed = true;
+                    f.Fixed = lv;
+                }
+                list.Add(f);
+            }
+            list.AddRange(builtIn);
+            Formats = list.ToArray();
+        }
+
+        internal Regex GetFormatRegex(Format f)
+        {
+            Regex r = System.Threading.Volatile.Read(ref f.Compiled);
+            if (r != null) return r;
+            lock (BuiltInLock)
+            {
+                r = f.Compiled;
+                if (r == null) { r = new Regex(f.Pattern, f.Options, Timeout); System.Threading.Volatile.Write(ref f.Compiled, r); }
+                return r;
+            }
+        }
+
+        internal Regex GetKvRegex()
+        {
+            Regex r = System.Threading.Volatile.Read(ref _kv);
+            if (r != null) return r;
+            lock (BuiltInLock)
+            {
+                if (!KvCache.TryGetValue(_timeoutMs, out r))
+                {
+                    r = new Regex(LevelDetector.KeyValuePattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, Timeout);
+                    KvCache[_timeoutMs] = r;
+                }
+                System.Threading.Volatile.Write(ref _kv, r);
+                return r;
+            }
+        }
+
+        private static Format[] GetBuiltIn(int timeoutMs)
+        {
+            lock (BuiltInLock)
+            {
+                Format[] cached;
+                if (BuiltInCache.TryGetValue(timeoutMs, out cached)) return cached;
+                Format[] built = LevelDetector.BuildBuiltInFormats();
+                BuiltInCache[timeoutMs] = built;
+                return built;
+            }
+        }
+    }
+
     /// <summary>既知のログ書式からログレベルを判定する。本文中に ERROR などの語があるだけでは判定しない。</summary>
     public sealed class LevelDetector
     {
@@ -53,7 +136,8 @@ namespace Cwl
 
         private const string LvJa = @"(?:重大|警告|情報|構成|普通|詳細|最も詳細)";
 
-        private sealed class Format { public Regex R; public byte Basis; public bool Telegraf; public LogLevel Fixed; public bool UseFixed; }
+        internal static int BuiltInCount { get { return BuiltIn.Length; } }
+        internal const string KeyValuePattern = @"(?:^|[\s,;{\[(""])(?:log[_.]?level|level|lvl|severity)""?\s*[=:]\s*""?(?<level>" + Lv + @")\b";
 
         /// <summary>判定根拠の一覧 (添字が RecIndex.LevelBasis に対応)。</summary>
         public static List<string> BasisNames(RuleSet rules)
@@ -78,66 +162,64 @@ namespace Cwl
             return l;
         }
 
-        // 名称, 確からしさ, 正規表現, 大文字小文字の無視 (i) / Telegraf 形式 (t)
+        // 名称, 確からしさ, 正規表現, 大文字小文字の無視 (i) / Telegraf 形式 (t), 先頭文字ゲート種別
         private static readonly string[][] BuiltIn =
         {
-            new[] { "JBoss EAP / WildFly 形式", "高", @"^(?:" + Ts + @")\s+(?<level>" + Lv + @")\s+\[(?<logger>[^\]\s]+)\]\s+\((?<thread>[^()]*)\)\s*", "" },
-            new[] { "Spring Boot 形式", "高", @"^(?:" + Ts + @")\s+(?<level>" + Lv + @")\s+\d+\s+---\s+(?:\[[^\]]*\]\s+)?\[(?<thread>[^\]]*)\]\s+(?<logger>\S+)\s*:\s*", "" },
-            new[] { "Logback / Log4j2 形式 (スレッドが先)", "高", @"^(?:" + Ts + @")\s+\[(?<thread>[^\]]*)\]\s+(?<level>" + Lv + @")\s+(?:(?<logger>[\w.$\-\[\]/]+)\s+-\s+)?", "" },
-            new[] { "Log4j2 / SLF4J 形式 (日時 レベル)", "高", @"^(?:" + Ts + @")\s+\[?(?<level>" + Lv + @")\]?(?=[\s:|])\s*(?:\[(?<logger>[^\]\s]+)\]\s*)?", "" },
-            new[] { "Python logging 形式", "高", @"^(?:" + Ts + @")\s+-\s+(?<logger>\S+)\s+-\s+(?<level>" + Lv + @")\s+-\s+", "" },
-            new[] { "Python logging 形式 (basicConfig)", "高", @"^(?<level>DEBUG|INFO|WARNING|ERROR|CRITICAL):(?<logger>[\w.\-]+):", "" },
-            new[] { "AWS Lambda (Node.js) 形式", "高", @"^\d{4}-\d{2}-\d{2}T[\d:.]+Z\t(?:[0-9a-fA-F-]{36}|undefined)\t(?<level>" + Lv + @")\t", "" },
-            new[] { "AWS Lambda (Python) 形式", "高", @"^\[(?<level>" + Lv + @")\]\t\d{4}-\d{2}-\d{2}T[\d:.]+Z\t(?:[0-9a-fA-F-]{36})?\t?", "" },
-            new[] { "JVM 統合ログ (GC など) 形式", "高", @"^\[[\d.,:T+\-Zs]+\](?:\[[\d.]+m?s\])?(?:\[\d+\])*\[(?<level>error|warning|info|debug|trace)\s*\]\[[\w, ,+]+\]\s*", "i" },
-            new[] { "MySQL エラーログ形式", "高", @"^\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:\d{2})\s+\d+\s+\[(?<level>Note|Warning|Error)\]\s+(?:\[MY-\d+\]\s+)?(?:\[\w+\]\s+)?", "i" },
-            new[] { "CloudWatch Agent (Telegraf) 形式", "高", @"^(?:" + Ts + @")\s+(?<level>[DIWE])!\s+", "t" },
-            new[] { "OpenTelemetry Collector / zap 形式", "高", @"^(?:" + Ts + @")\t(?<level>debug|info|warn|error|panic|fatal)\t", "i" },
-            new[] { "Tomcat (OneLineFormatter) 形式", "高", @"^\d{2}-[A-Za-z]{3}-\d{4}\s+\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?\s+(?<level>" + Lv + @")\s+\[(?<thread>[^\]]*)\]\s+(?<logger>\S+)\s*", "" },
+            new[] { "JBoss EAP / WildFly 形式", "高", @"^(?:" + Ts + @")\s+(?<level>" + Lv + @")\s+\[(?<logger>[^\]\s]+)\]\s+\((?<thread>[^()]*)\)\s*", "", "1" },
+            new[] { "Spring Boot 形式", "高", @"^(?:" + Ts + @")\s+(?<level>" + Lv + @")\s+\d+\s+---\s+(?:\[[^\]]*\]\s+)?\[(?<thread>[^\]]*)\]\s+(?<logger>\S+)\s*:\s*", "", "1" },
+            new[] { "Logback / Log4j2 形式 (スレッドが先)", "高", @"^(?:" + Ts + @")\s+\[(?<thread>[^\]]*)\]\s+(?<level>" + Lv + @")\s+(?:(?<logger>[\w.$\-\[\]/]+)\s+-\s+)?", "", "1" },
+            new[] { "Log4j2 / SLF4J 形式 (日時 レベル)", "高", @"^(?:" + Ts + @")\s+\[?(?<level>" + Lv + @")\]?(?=[\s:|])\s*(?:\[(?<logger>[^\]\s]+)\]\s*)?", "", "1" },
+            new[] { "Python logging 形式", "高", @"^(?:" + Ts + @")\s+-\s+(?<logger>\S+)\s+-\s+(?<level>" + Lv + @")\s+-\s+", "", "1" },
+            new[] { "Python logging 形式 (basicConfig)", "高", @"^(?<level>DEBUG|INFO|WARNING|ERROR|CRITICAL):(?<logger>[\w.\-]+):", "", "6" },
+            new[] { "AWS Lambda (Node.js) 形式", "高", @"^\d{4}-\d{2}-\d{2}T[\d:.]+Z\t(?:[0-9a-fA-F-]{36}|undefined)\t(?<level>" + Lv + @")\t", "", "2" },
+            new[] { "AWS Lambda (Python) 形式", "高", @"^\[(?<level>" + Lv + @")\]\t\d{4}-\d{2}-\d{2}T[\d:.]+Z\t(?:[0-9a-fA-F-]{36})?\t?", "", "3" },
+            new[] { "JVM 統合ログ (GC など) 形式", "高", @"^\[[\d.,:T+\-Zs]+\](?:\[[\d.]+m?s\])?(?:\[\d+\])*\[(?<level>error|warning|info|debug|trace)\s*\]\[[\w, ,+]+\]\s*", "i", "3" },
+            new[] { "MySQL エラーログ形式", "高", @"^\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:\d{2})\s+\d+\s+\[(?<level>Note|Warning|Error)\]\s+(?:\[MY-\d+\]\s+)?(?:\[\w+\]\s+)?", "i", "2" },
+            new[] { "CloudWatch Agent (Telegraf) 形式", "高", @"^(?:" + Ts + @")\s+(?<level>[DIWE])!\s+", "t", "1" },
+            new[] { "OpenTelemetry Collector / zap 形式", "高", @"^(?:" + Ts + @")\t(?<level>debug|info|warn|error|panic|fatal)\t", "i", "1" },
+            new[] { "Tomcat (OneLineFormatter) 形式", "高", @"^\d{2}-[A-Za-z]{3}-\d{4}\s+\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?\s+(?<level>" + Lv + @")\s+\[(?<thread>[^\]]*)\]\s+(?<logger>\S+)\s*", "", "4" },
             // java.util.logging の既定 (SimpleFormatter) は 2 行で出力する。日本語ロケールではレベル名も日本語になる。
-            new[] { "java.util.logging 形式", "高", @"^(?:[A-Z][a-z]{2}|\d{1,2}月)\s+\d{1,2},\s+\d{4}\s+\d{1,2}:\d{2}:\d{2}\s+(?:AM|PM|午前|午後)\s+(?<logger>\S+)[^\r\n]*\r?\n(?<level>" + Lv + "|" + LvJa + @")\s*:\s*", "" },
+            new[] { "java.util.logging 形式", "高", @"^(?:[A-Z][a-z]{2}|\d{1,2}月)\s+\d{1,2},\s+\d{4}\s+\d{1,2}:\d{2}:\d{2}\s+(?:AM|PM|午前|午後)\s+(?<logger>\S+)[^\r\n]*\r?\n(?<level>" + Lv + "|" + LvJa + @")\s*:\s*", "", "5" },
             // 「詳細: …」などは通常の文章の見出しとしても使われるため、単独の行では重大・警告・情報だけを対象にする。
-            new[] { "行頭の日本語レベル", "中", @"^\s*(?<level>重大|警告|情報)\s*[:：]\s*", "" },
-            new[] { "角括弧つきレベル", "高", @"^\s*(?:(?:" + Ts + @")\s+)?\[\s*(?<level>" + Lv + @")\s*\]\s*:?\s*", "i" },
-            new[] { "行頭の大文字レベル", "中", @"^\s*(?<level>" + Lv + @")(?=[\s:|\-,]|$)[\s:|\-,]*", "" }
+            new[] { "行頭の日本語レベル", "中", @"^\s*(?<level>重大|警告|情報)\s*[:：]\s*", "", "7" },
+            new[] { "角括弧つきレベル", "高", @"^\s*(?:(?:" + Ts + @")\s+)?\[\s*(?<level>" + Lv + @")\s*\]\s*:?\s*", "i", "8" },
+            new[] { "行頭の大文字レベル", "中", @"^\s*(?<level>" + Lv + @")(?=[\s:|\-,]|$)[\s:|\-,]*", "", "9" }
         };
 
-        private static readonly Regex KeyValueSource = new Regex(@"(?:^|[\s,;{\[(""])(?:log[_.]?level|level|lvl|severity)""?\s*[=:]\s*""?(?<level>" + Lv + @")\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
-
-        private readonly List<Format> _formats = new List<Format>();
-        private readonly Regex _kv;
-        public int Timeouts;
-
-        public LevelDetector(RuleSet rules)
+        internal static CompiledLevelDetector.Format[] BuildBuiltInFormats()
         {
-            TimeSpan limit = TimeSpan.FromMilliseconds(rules.RegexTimeoutMs);
-            // 利用者定義ルールを組み込みの書式より先に評価する。
-            for (int i = 0; i < rules.LevelRules.Count; i++)
-            {
-                LevelRule r = rules.LevelRules[i];
-                Format f = new Format();
-                f.R = new Regex(r.Pattern, RegexOptions.CultureInvariant | RegexOptions.Compiled | (r.IgnoreCase ? RegexOptions.IgnoreCase : RegexOptions.None), limit);
-                f.Basis = (byte)(4 + BuiltIn.Length + i);
-                if (r.FixedLevel.Length > 0)
-                {
-                    LogLevel lv;
-                    if (!Levels.TryParse(r.FixedLevel, out lv) && !string.Equals(r.FixedLevel, "UNKNOWN", StringComparison.OrdinalIgnoreCase)) throw new CwlException("CONFIG", "ログレベル規則「" + r.Name + "」の level「" + r.FixedLevel + "」は使用できません。");
-                    f.UseFixed = true;
-                    f.Fixed = lv;
-                }
-                _formats.Add(f);
-            }
+            CompiledLevelDetector.Format[] list = new CompiledLevelDetector.Format[BuiltIn.Length];
             for (int i = 0; i < BuiltIn.Length; i++)
             {
-                Format f = new Format();
+                CompiledLevelDetector.Format f = new CompiledLevelDetector.Format();
                 RegexOptions o = RegexOptions.CultureInvariant | RegexOptions.Compiled;
                 if (BuiltIn[i][3] == "i") o |= RegexOptions.IgnoreCase;
-                f.R = new Regex(BuiltIn[i][2], o, limit);
+                f.Pattern = BuiltIn[i][2];
+                f.Options = o;
                 f.Basis = (byte)(4 + i);
                 f.Telegraf = BuiltIn[i][3] == "t";
-                _formats.Add(f);
+                f.Gate = byte.Parse(BuiltIn[i][4], CultureInfo.InvariantCulture);
+                list[i] = f;
             }
-            _kv = new Regex(KeyValueSource.ToString(), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, limit);
+            return list;
+        }
+
+        private readonly CompiledLevelDetector _compiled;
+        public int Timeouts;
+
+        public LevelDetector(RuleSet rules) : this(new CompiledLevelDetector(rules)) { }
+
+        public LevelDetector(CompiledLevelDetector compiled) { _compiled = compiled; }
+
+        private static bool StartsWithTs(string s, int at)
+        {
+            int rem = s.Length - at;
+            if (rem < 8) return false;
+            char c = s[at];
+            if (c < '0' || c > '9') return false;
+            if (s[at + 2] == ':' && s[at + 5] == ':') return true;
+            if (rem >= 19 && (s[at + 4] == '-' || s[at + 4] == '/') && s[at + 7] == s[at + 4]) return true;
+            return false;
         }
 
         public HeaderInfo Detect(string message)
@@ -146,17 +228,39 @@ namespace Cwl
             h.Thread = "";
             h.Logger = "";
             if (string.IsNullOrEmpty(message)) return h;
-            for (int i = 0; i < _formats.Count; i++)
+            char c0 = message[0];
+            int ws = 0;
+            while (ws < message.Length && char.IsWhiteSpace(message[ws])) ws++;
+            char cn = ws < message.Length ? message[ws] : '\0';
+            bool ts0 = StartsWithTs(message, 0);
+            bool isoT = ts0 && message.Length >= 11 && message[4] == '-' && message[10] == 'T';
+            bool tsWs = ws == 0 ? ts0 : StartsWithTs(message, ws);
+            CompiledLevelDetector.Format[] formats = _compiled.Formats;
+            for (int i = 0; i < formats.Length; i++)
             {
-                Format f = _formats[i];
+                CompiledLevelDetector.Format f = formats[i];
+                switch (f.Gate)
+                {
+                    case 1: if (!ts0) continue; break;
+                    case 2: if (!isoT) continue; break;
+                    case 3: if (c0 != '[') continue; break;
+                    case 4: if (message.Length < 11 || c0 < '0' || c0 > '9' || message[2] != '-') continue; break;
+                    case 5: if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')) || message.IndexOf('\n') < 0) continue; break;
+                    case 6: if (c0 != 'D' && c0 != 'I' && c0 != 'W' && c0 != 'E' && c0 != 'C') continue; break;
+                    case 7: if (cn != '重' && cn != '警' && cn != '情') continue; break;
+                    case 8: if (cn != '[' && !tsWs) continue; break;
+                    case 9: if (cn < 'A' || cn > 'Z') continue; break;
+                }
+                Regex rx = _compiled.GetFormatRegex(f);
                 Match m;
-                try { m = f.R.Match(message); if (!m.Success) continue; }
+                try { m = rx.Match(message); if (!m.Success) continue; }
                 catch (RegexMatchTimeoutException) { Timeouts++; continue; }
                 LogLevel lv = LogLevel.UNKNOWN;
                 Group g = m.Groups["level"];
-                if (f.UseFixed) lv = f.Fixed;
-                else if (f.Telegraf) lv = g.Value == "E" ? LogLevel.ERROR : (g.Value == "W" ? LogLevel.WARN : (g.Value == "I" ? LogLevel.INFO : LogLevel.DEBUG));
-                else if (!Levels.TryParse(g.Value, out lv)) continue;
+                if (f.Telegraf) lv = g.Value == "E" ? LogLevel.ERROR : (g.Value == "W" ? LogLevel.WARN : (g.Value == "I" ? LogLevel.INFO : LogLevel.DEBUG));
+                else if (g.Success && Levels.TryParse(g.Value, out lv)) { }
+                else if (f.UseFixed) lv = f.Fixed;
+                else continue;
                 h.Level = lv;
                 h.Basis = f.Basis;
                 h.Thread = m.Groups["thread"].Value.Trim();
@@ -169,7 +273,7 @@ namespace Cwl
             if (head.IndexOf('=') >= 0 || head.IndexOf(':') >= 0)
             {
                 Match m;
-                try { m = _kv.Match(head); }
+                try { m = _compiled.GetKvRegex().Match(head); }
                 catch (RegexMatchTimeoutException) { Timeouts++; return h; }
                 LogLevel lv;
                 if (m.Success && Levels.TryParse(m.Groups["level"].Value, out lv)) { h.Level = lv; h.Basis = BasisKeyValue; }
@@ -260,26 +364,224 @@ namespace Cwl
         }
     }
 
-    public sealed class RecordEnricher
+    /// <summary>レコード解釈規則の事前構築データ (不変)。Aho-Corasick オートマトンと名前辞書を共有し、正規表現は初回該当時のみ 1 度コンパイルして全ワーカーで共有する。</summary>
+    public sealed class CompiledEnricherRules
     {
-        private struct MetricName { public ushort Metric; public double Factor; public bool Assumed; }
-        private struct FileMetricColumn { public int Column; public ushort Metric; public double Factor; public bool Assumed; }
+        internal struct MetricName { public ushort Metric; public double Factor; public bool Assumed; public bool IsTime; }
+        internal const uint BuiltInException = 1U << 0;
+        internal const uint BuiltInStack = 1U << 1;
+        internal const uint BuiltInAccess = 1U << 2;
+        internal const uint BuiltInStatus = 1U << 3;
+        internal const string DefaultContinuationPattern = @"^(?:\s+at\s+[\w$.<>/@]+|\s*\.{3}\s+\d+\s+(?:more|common frames omitted)|Caused by:\s|\s*Suppressed:\s)";
+        private const string ExceptionPattern = @"(?<![\w$.])(?:[A-Za-z_$][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error|Throwable)\b|\b[A-Z][A-Za-z0-9]*(?:Exception|Error):\s";
+        // 「exited with status 137」のような終了コードを、HTTP ステータスと取り違えない。
+        private const string StatusPattern = @"(?:\bHTTP(?:/\d(?:\.\d)?)?""?\s+|(?<!\bexit(?:ed|ing)?(?:\s+with)?\s+)\b(?:http[_ ]?)?status(?:[_ ]?code)?\s*[=:]?\s*|\bresponse[_ ]?code\s*[=:]?\s*)(?<s>[1-5]\d{2})\b";
+        private const string AccessPattern = @"""(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+\S+(?:\s+HTTP/\d(?:\.\d)?)?""\s+(?<s>[1-5]\d{2})\b";
+        private const RegexOptions RxOpt = RegexOptions.CultureInvariant | RegexOptions.Compiled;
 
-        private readonly RuleSet _rules;
-        private readonly LevelDetector _levels;
-        private readonly StreamNameParser _streams;
-        private readonly KeywordMatcher _keywords;
-        private readonly KeywordMatcher _hints;
-        private readonly ulong _always;
+        private static readonly string[][] BuiltInHints =
+        {
+            new[] { "exception", "error", "throwable" },
+            new[] { "at " },
+            new[] { "\"get ", "\"post ", "\"put ", "\"delete ", "\"patch ", "\"head ", "\"options " },
+            new[] { "http", "status", "response" }
+        };
+
+        private readonly object _compileLock = new object();
+        internal readonly RuleSet Rules;
+        internal readonly CompiledLevelDetector Levels;
+        internal readonly MessageScanner Scanner;
+        internal readonly TimeSpan Timeout;
+        internal readonly ulong AlwaysHints;
+        internal readonly int[] IdHintBit;
+        internal readonly int[] MetricHintBit;
+        internal readonly Dictionary<string, MetricName> MetricNames = new Dictionary<string, MetricName>(StringComparer.Ordinal);
+        internal readonly Dictionary<string, int> IdNames = new Dictionary<string, int>(StringComparer.Ordinal);
+        internal readonly bool IsDefaultContinuation;
+
         private readonly Regex[] _presetRegex;
         private readonly Regex[] _idRegex;
         private readonly Regex[][] _metricRegex;
-        private readonly Dictionary<string, MetricName> _metricNames = new Dictionary<string, MetricName>(StringComparer.Ordinal);
-        private readonly Dictionary<string, int> _idNames = new Dictionary<string, int>(StringComparer.Ordinal);
-        private readonly Regex _continuation;
-        private readonly Regex _exception;
-        private readonly Regex _status;
-        private readonly Regex _access;
+        private Regex _continuation;
+        private Regex _exceptionRegex;
+        private Regex _statusRegex;
+        private Regex _accessRegex;
+
+        public CompiledEnricherRules(RuleSet rules)
+        {
+            Rules = rules;
+            Levels = new CompiledLevelDetector(rules);
+            Timeout = TimeSpan.FromMilliseconds(rules.RegexTimeoutMs);
+            _presetRegex = new Regex[rules.Presets.Count];
+            _idRegex = new Regex[rules.IdRules.Count];
+            _metricRegex = new Regex[rules.Metrics.Count][];
+
+            List<string[]> presetSets = new List<string[]>(rules.Presets.Count);
+            for (int i = 0; i < rules.Presets.Count; i++) presetSets.Add(rules.Presets[i].Keywords);
+
+            List<string[]> hintSets = new List<string[]>();
+            IdHintBit = new int[rules.IdRules.Count];
+            for (int i = 0; i < rules.IdRules.Count; i++)
+            {
+                IdHintBit[i] = -1;
+                if (rules.IdRules[i].Pattern.Length > 0)
+                {
+                    int bit = hintSets.Count;
+                    if (bit >= 64) throw new CwlException("CONFIG", "本文抽出を行う識別子規則と性能指標の合計は 64 件までです。");
+                    IdHintBit[i] = bit;
+                    hintSets.Add(rules.IdRules[i].Hints);
+                    if (rules.IdRules[i].Hints.Length == 0) AlwaysHints |= 1UL << bit;
+                }
+                foreach (string n in rules.IdRules[i].Names) IdNames[JsonDocument.NormalizeName(n)] = i;
+            }
+
+            MetricHintBit = new int[rules.Metrics.Count];
+            for (int i = 0; i < rules.Metrics.Count; i++)
+            {
+                MetricHintBit[i] = -1;
+                MetricRule m = rules.Metrics[i];
+                if (m.Patterns.Length > 0)
+                {
+                    int bit = hintSets.Count;
+                    if (bit >= 64) throw new CwlException("CONFIG", "本文抽出を行う識別子規則と性能指標の合計は 64 件までです。");
+                    MetricHintBit[i] = bit;
+                    hintSets.Add(m.Hints);
+                    if (m.Hints.Length == 0) AlwaysHints |= 1UL << bit;
+                }
+                double def;
+                TimeUnits.TryFactor(m.DefaultUnit, out def);
+                foreach (string raw in m.Names)
+                {
+                    string n = JsonDocument.NormalizeName(raw);
+                    MetricName mn;
+                    mn.Metric = (ushort)i;
+                    mn.IsTime = m.IsTime;
+                    if (!m.IsTime) { mn.Factor = 1; mn.Assumed = false; if (!MetricNames.ContainsKey(n)) MetricNames[n] = mn; continue; }
+                    bool suffixed = false;
+                    foreach (KeyValuePair<string, double> s in TimeUnits.NameSuffixes)
+                    {
+                        if (n.Length > s.Key.Length + 3 && n.EndsWith(s.Key, StringComparison.Ordinal) && s.Key != "s") { mn.Factor = s.Value; mn.Assumed = false; if (!MetricNames.ContainsKey(n)) MetricNames[n] = mn; suffixed = true; break; }
+                    }
+                    if (suffixed) continue;
+                    mn.Factor = def;
+                    mn.Assumed = true;
+                    if (!MetricNames.ContainsKey(n)) MetricNames[n] = mn;
+                    foreach (KeyValuePair<string, double> s in TimeUnits.NameSuffixes)
+                    {
+                        if (s.Key == "s") continue; // 「requests」など複数形と区別できないため、末尾の s だけでは秒と判断しない
+                        MetricName sn;
+                        sn.Metric = (ushort)i;
+                        sn.Factor = s.Value;
+                        sn.Assumed = false;
+                        sn.IsTime = true;
+                        if (!MetricNames.ContainsKey(n + s.Key)) MetricNames[n + s.Key] = sn;
+                    }
+                }
+            }
+
+            Scanner = new MessageScanner(presetSets, hintSets, BuiltInHints);
+            IsDefaultContinuation = rules.ContinuationPattern == DefaultContinuationPattern;
+        }
+
+        internal Regex GetPresetRegex(int i)
+        {
+            Regex r = System.Threading.Volatile.Read(ref _presetRegex[i]);
+            if (r != null) return r;
+            lock (_compileLock)
+            {
+                r = _presetRegex[i];
+                if (r == null) { r = new Regex(Rules.Presets[i].Pattern, RxOpt, Timeout); System.Threading.Volatile.Write(ref _presetRegex[i], r); }
+                return r;
+            }
+        }
+
+        internal Regex GetIdRegex(int i)
+        {
+            Regex r = System.Threading.Volatile.Read(ref _idRegex[i]);
+            if (r != null) return r;
+            lock (_compileLock)
+            {
+                r = _idRegex[i];
+                if (r == null) { r = new Regex(Rules.IdRules[i].Pattern, RxOpt, Timeout); System.Threading.Volatile.Write(ref _idRegex[i], r); }
+                return r;
+            }
+        }
+
+        internal Regex[] GetMetricRegex(int i)
+        {
+            Regex[] arr = System.Threading.Volatile.Read(ref _metricRegex[i]);
+            if (arr != null) return arr;
+            lock (_compileLock)
+            {
+                arr = _metricRegex[i];
+                if (arr == null)
+                {
+                    string[] pats = Rules.Metrics[i].Patterns;
+                    arr = new Regex[pats.Length];
+                    for (int k = 0; k < pats.Length; k++) arr[k] = new Regex(pats[k], RxOpt, Timeout);
+                    System.Threading.Volatile.Write(ref _metricRegex[i], arr);
+                }
+                return arr;
+            }
+        }
+
+        internal Regex GetContinuationRegex()
+        {
+            Regex r = System.Threading.Volatile.Read(ref _continuation);
+            if (r != null) return r;
+            lock (_compileLock)
+            {
+                r = _continuation;
+                if (r == null) { r = new Regex(Rules.ContinuationPattern, RxOpt, Timeout); System.Threading.Volatile.Write(ref _continuation, r); }
+                return r;
+            }
+        }
+
+        internal Regex GetExceptionRegex()
+        {
+            Regex r = System.Threading.Volatile.Read(ref _exceptionRegex);
+            if (r != null) return r;
+            lock (_compileLock)
+            {
+                r = _exceptionRegex;
+                if (r == null) { r = new Regex(ExceptionPattern, RxOpt, Timeout); System.Threading.Volatile.Write(ref _exceptionRegex, r); }
+                return r;
+            }
+        }
+
+        internal Regex GetStatusRegex()
+        {
+            Regex r = System.Threading.Volatile.Read(ref _statusRegex);
+            if (r != null) return r;
+            lock (_compileLock)
+            {
+                r = _statusRegex;
+                if (r == null) { r = new Regex(StatusPattern, RxOpt | RegexOptions.IgnoreCase, Timeout); System.Threading.Volatile.Write(ref _statusRegex, r); }
+                return r;
+            }
+        }
+
+        internal Regex GetAccessRegex()
+        {
+            Regex r = System.Threading.Volatile.Read(ref _accessRegex);
+            if (r != null) return r;
+            lock (_compileLock)
+            {
+                r = _accessRegex;
+                if (r == null) { r = new Regex(AccessPattern, RxOpt, Timeout); System.Threading.Volatile.Write(ref _accessRegex, r); }
+                return r;
+            }
+        }
+    }
+
+    public sealed class RecordEnricher
+    {
+        private struct FileMetricColumn { public int Column; public ushort Metric; public double Factor; public bool Assumed; public bool IsTime; }
+
+        private readonly CompiledEnricherRules _c;
+        private readonly RuleSet _rules;
+        private readonly LevelDetector _levels;
+        private readonly StreamNameParser _streams;
         private readonly JsonDocument _json = new JsonDocument();
         private int _timeouts;
 
@@ -294,70 +596,20 @@ namespace Cwl
         public static KeywordMatcher CreateHintMatcher(RuleSet rules)
         {
             List<string[]> sets = new List<string[]>();
-            foreach (IdRule r in rules.IdRules) sets.Add(r.Hints);
-            foreach (MetricRule r in rules.Metrics) sets.Add(r.Hints);
-            if (sets.Count > 64) throw new CwlException("CONFIG", "識別子規則と性能指標の合計は 64 件までです (現在 " + sets.Count + " 件)。");
+            foreach (IdRule r in rules.IdRules) if (r.Pattern.Length > 0) sets.Add(r.Hints);
+            foreach (MetricRule r in rules.Metrics) if (r.Patterns.Length > 0) sets.Add(r.Hints);
+            if (sets.Count > 64) throw new CwlException("CONFIG", "本文抽出を行う識別子規則と性能指標の合計は 64 件までです (現在 " + sets.Count + " 件)。");
             return new KeywordMatcher(sets);
         }
 
-        public RecordEnricher(RuleSet rules, KeywordMatcher keywords, KeywordMatcher hints)
+        public RecordEnricher(RuleSet rules, KeywordMatcher keywords, KeywordMatcher hints) : this(new CompiledEnricherRules(rules)) { }
+
+        public RecordEnricher(CompiledEnricherRules compiled)
         {
-            _rules = rules;
-            _keywords = keywords;
-            _hints = hints;
-            for (int i = 0; i < rules.IdRules.Count; i++) if (rules.IdRules[i].Hints.Length == 0) _always |= 1UL << i;
-            for (int i = 0; i < rules.Metrics.Count; i++) if (rules.Metrics[i].Hints.Length == 0) _always |= 1UL << (rules.IdRules.Count + i);
-            _levels = new LevelDetector(rules);
-            _streams = new StreamNameParser(rules);
-            TimeSpan limit = TimeSpan.FromMilliseconds(rules.RegexTimeoutMs);
-            const RegexOptions o = RegexOptions.CultureInvariant | RegexOptions.Compiled;
-            _presetRegex = new Regex[rules.Presets.Count];
-            for (int i = 0; i < _presetRegex.Length; i++) if (rules.Presets[i].Pattern.Length > 0) _presetRegex[i] = new Regex(rules.Presets[i].Pattern, o, limit);
-            _idRegex = new Regex[rules.IdRules.Count];
-            for (int i = 0; i < _idRegex.Length; i++)
-            {
-                if (rules.IdRules[i].Pattern.Length > 0) _idRegex[i] = new Regex(rules.IdRules[i].Pattern, o, limit);
-                foreach (string n in rules.IdRules[i].Names) _idNames[JsonDocument.NormalizeName(n)] = i;
-            }
-            _metricRegex = new Regex[rules.Metrics.Count][];
-            for (int i = 0; i < rules.Metrics.Count; i++)
-            {
-                MetricRule m = rules.Metrics[i];
-                _metricRegex[i] = new Regex[m.Patterns.Length];
-                for (int k = 0; k < m.Patterns.Length; k++) _metricRegex[i][k] = new Regex(m.Patterns[k], o, limit);
-                double def;
-                TimeUnits.TryFactor(m.DefaultUnit, out def);
-                foreach (string raw in m.Names)
-                {
-                    string n = JsonDocument.NormalizeName(raw);
-                    MetricName mn;
-                    mn.Metric = (ushort)i;
-                    if (!m.IsTime) { mn.Factor = 1; mn.Assumed = false; if (!_metricNames.ContainsKey(n)) _metricNames[n] = mn; continue; }
-                    bool suffixed = false;
-                    foreach (KeyValuePair<string, double> s in TimeUnits.NameSuffixes)
-                    {
-                        if (n.Length > s.Key.Length + 3 && n.EndsWith(s.Key, StringComparison.Ordinal) && s.Key != "s") { mn.Factor = s.Value; mn.Assumed = false; if (!_metricNames.ContainsKey(n)) _metricNames[n] = mn; suffixed = true; break; }
-                    }
-                    if (suffixed) continue;
-                    mn.Factor = def;
-                    mn.Assumed = true;
-                    if (!_metricNames.ContainsKey(n)) _metricNames[n] = mn;
-                    foreach (KeyValuePair<string, double> s in TimeUnits.NameSuffixes)
-                    {
-                        if (s.Key == "s") continue; // 「requests」など複数形と区別できないため、末尾の s だけでは秒と判断しない
-                        MetricName sn;
-                        sn.Metric = (ushort)i;
-                        sn.Factor = s.Value;
-                        sn.Assumed = false;
-                        if (!_metricNames.ContainsKey(n + s.Key)) _metricNames[n + s.Key] = sn;
-                    }
-                }
-            }
-            _continuation = new Regex(rules.ContinuationPattern, o, limit);
-            _exception = new Regex(@"(?<![\w$.])(?:[A-Za-z_$][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error|Throwable)\b|\b[A-Z][A-Za-z0-9]*(?:Exception|Error):\s", o, limit);
-            // 「exited with status 137」のような終了コードを、HTTP ステータスと取り違えない。
-            _status = new Regex(@"(?:\bHTTP(?:/\d(?:\.\d)?)?""?\s+|(?<!\bexit(?:ed|ing)?(?:\s+with)?\s+)\b(?:http[_ ]?)?status(?:[_ ]?code)?\s*[=:]?\s*|\bresponse[_ ]?code\s*[=:]?\s*)(?<s>[1-5]\d{2})\b", o | RegexOptions.IgnoreCase, limit);
-            _access = new Regex(@"""(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+\S+(?:\s+HTTP/\d(?:\.\d)?)?""\s+(?<s>[1-5]\d{2})\b", o, limit);
+            _c = compiled;
+            _rules = compiled.Rules;
+            _levels = new LevelDetector(compiled.Levels);
+            _streams = new StreamNameParser(_rules);
         }
 
         /// <summary>処理対象のファイルを切り替える。</summary>
@@ -378,9 +630,9 @@ namespace Cwl
                 int id;
                 string role = file.Format.Columns[c].Role;
                 if (role.Length > 0 && RuleIndexForRole(role) >= 0) _idColumns[RuleIndexForRole(role)] = c;
-                else if (role.Length == 0 && _idNames.TryGetValue(n, out id) && _idColumns[id] < 0) _idColumns[id] = c;
+                else if (role.Length == 0 && _c.IdNames.TryGetValue(n, out id) && _idColumns[id] < 0) _idColumns[id] = c;
                 string unit;
-                MetricName mn;
+                CompiledEnricherRules.MetricName mn;
                 FileMetricColumn mc = new FileMetricColumn();
                 mc.Column = c;
                 if (spec.MetricColumns.TryGetValue(file.ColumnNames[c], out unit))
@@ -390,15 +642,17 @@ namespace Cwl
                         if (_rules.Metrics[k].Id != "column:" + file.ColumnNames[c]) continue;
                         mc.Metric = (ushort)k;
                         double f;
-                        mc.Factor = TimeUnits.TryFactor(unit, out f) ? f : 1;
+                        mc.IsTime = TimeUnits.TryFactor(unit, out f);
+                        mc.Factor = mc.IsTime ? f : 1;
                         _metricColumns.Add(mc);
                     }
                 }
-                else if (_metricNames.TryGetValue(n, out mn) && !metricUsed[mn.Metric])
+                else if (_c.MetricNames.TryGetValue(n, out mn) && !metricUsed[mn.Metric])
                 {
                     metricUsed[mn.Metric] = true;
                     mc.Metric = mn.Metric;
                     mc.Factor = mn.Factor;
+                    mc.IsTime = mn.IsTime;
                     // @duration などは CloudWatch Logs がミリ秒で生成する値
                     mc.Assumed = mn.Assumed && !file.ColumnNames[c].StartsWith("@", StringComparison.Ordinal);
                     _metricColumns.Add(mc);
@@ -457,11 +711,16 @@ namespace Cwl
             bool json = false;
             if (start < msg.Length && msg[start] == '{')
             {
-                json = _json.TryParse(msg, start);
-                if (json)
+                if (_json.TryParseWhole(msg, start))
                 {
+                    json = true;
                     ix.Flags |= RecFlags.Json;
-                    ExpandNested();
+                    _json.ExpandNested();
+                }
+                else if (_rules.ParseEmbeddedJson && _json.TryParse(msg, start))
+                {
+                    json = true;
+                    ix.Flags |= RecFlags.EmbeddedJson;
                 }
             }
             else if (_rules.ParseEmbeddedJson)
@@ -516,14 +775,18 @@ namespace Cwl
             p.Thread = Field(f, file.ColThread);
             if (p.Thread.Length == 0) p.Thread = json ? (_json.Find("threadname", "thread") ?? h.Thread ?? "") : (h.Thread ?? "");
 
+            // --- 1 パス統合走査 (プリセット・ヒント・内蔵手掛かり・改行・置換文字・数字・引用符)
+            MessageScanner.ScanResult scan = _c.Scanner.Scan(msg, start, end);
+            ulong hints = scan.Hints | _c.AlwaysHints;
+
             // --- 識別子
-            ulong hints = _hints.Scan(msg) | _always;
             string[] ids = null;
             for (int i = 0; i < _rules.IdRules.Count; i++)
             {
                 string v = Field(f, _idColumns[i]);
                 if (Text.IsNullLike(v) && json) v = FindId(i);
-                if (Text.IsNullLike(v) && _idRegex[i] != null && (hints & (1UL << i)) != 0) v = Capture(_idRegex[i], msg, "id");
+                int hbit = _c.IdHintBit[i];
+                if (Text.IsNullLike(v) && hbit >= 0 && (hints & (1UL << hbit)) != 0) v = Capture(_c.GetIdRegex(i), msg, "id");
                 if (Text.IsNullLike(v)) continue;
                 if (ids == null) ids = new string[_rules.IdRules.Count];
                 ids[i] = Text.Left(v.Trim(), 512);
@@ -532,48 +795,47 @@ namespace Cwl
             if (ids != null) ix.Flags |= RecFlags.HasIds;
 
             // --- 内容の特徴
-            for (int i = start; i < end; i++) if (msg[i] == '\n' || msg[i] == '\r') { ix.Flags |= RecFlags.MultiLine; break; }
-            if (msg.IndexOf('\uFFFD') >= 0) ix.Flags |= RecFlags.Replacement;
+            if (scan.HasNewline) ix.Flags |= RecFlags.MultiLine;
+            if (scan.HasReplacement) ix.Flags |= RecFlags.Replacement;
             if (msg.Length > 32000) ix.Flags |= RecFlags.LongMessage;
-            if (msg.IndexOf("Exception", StringComparison.Ordinal) >= 0 || msg.IndexOf("Error", StringComparison.Ordinal) >= 0 || msg.IndexOf("Throwable", StringComparison.Ordinal) >= 0)
-                if (Matches(_exception, msg)) ix.Flags |= RecFlags.HasException;
-            if (HasStackLine(msg)) ix.Flags |= RecFlags.HasStack;
-            if (Matches(_continuation, msg)) ix.Flags |= RecFlags.Continuation;
+            if ((scan.BuiltIn & CompiledEnricherRules.BuiltInException) != 0 && Matches(_c.GetExceptionRegex(), msg)) ix.Flags |= RecFlags.HasException;
+            if ((scan.BuiltIn & CompiledEnricherRules.BuiltInStack) != 0 && HasStackLine(msg)) ix.Flags |= RecFlags.HasStack;
+            if (MaybeContinuation(msg) && Matches(_c.GetContinuationRegex(), msg)) ix.Flags |= RecFlags.Continuation;
 
             // --- HTTP ステータス
             int status = 0;
             if (file.ColHttpStatus >= 0) status = StatusOf(Field(f, file.ColHttpStatus));
             if (status == 0 && json) status = StatusOf(_json.Find("httpstatus", "httpstatuscode", "statuscode", "status", "responsecode", "responsestatus", "httpresponsestatuscode"));
             if (status != 0) ix.Flags |= RecFlags.AccessLog;
-            else
+            else if (scan.HasDigit)
             {
-                if (msg.IndexOf('"') >= 0 && (msg.IndexOf("GET ", StringComparison.Ordinal) >= 0 || msg.IndexOf("POST ", StringComparison.Ordinal) >= 0 || msg.IndexOf("HTTP/", StringComparison.Ordinal) >= 0
-                    || msg.IndexOf("PUT ", StringComparison.Ordinal) >= 0 || msg.IndexOf("DELETE ", StringComparison.Ordinal) >= 0 || msg.IndexOf("HEAD ", StringComparison.Ordinal) >= 0))
+                if (scan.HasQuote && (scan.BuiltIn & CompiledEnricherRules.BuiltInAccess) != 0)
                 {
-                    status = StatusOf(Capture(_access, msg, "s"));
+                    status = StatusOf(Capture(_c.GetAccessRegex(), msg, "s"));
                     if (status != 0) ix.Flags |= RecFlags.AccessLog;
                 }
-                if (status == 0 && (msg.IndexOf("HTTP", StringComparison.OrdinalIgnoreCase) >= 0 || msg.IndexOf("status", StringComparison.OrdinalIgnoreCase) >= 0 || msg.IndexOf("response", StringComparison.OrdinalIgnoreCase) >= 0))
-                    status = StatusOf(Capture(_status, msg, "s"));
+                if (status == 0 && (scan.BuiltIn & CompiledEnricherRules.BuiltInStatus) != 0)
+                    status = StatusOf(Capture(_c.GetStatusRegex(), msg, "s"));
             }
             ix.HttpStatus = (short)status;
 
             // --- プリセット
-            ulong cand = _keywords.Scan(msg);
+            ulong cand = scan.Presets;
             ulong hit = 0;
             if (cand != 0)
             {
-                for (int i = 0; i < _presetRegex.Length; i++)
+                int pn = _rules.Presets.Count;
+                for (int i = 0; i < pn; i++)
                 {
                     ulong bit = 1UL << i;
                     if ((cand & bit) == 0) continue;
-                    if (_presetRegex[i] == null || Matches(_presetRegex[i], msg)) hit |= bit;
+                    if (_rules.Presets[i].Pattern.Length == 0 || Matches(_c.GetPresetRegex(i), msg)) hit |= bit;
                 }
             }
             ix.PresetMask = hit;
 
             // --- 性能値
-            ExtractMetrics(p, f, msg, json, hints);
+            ExtractMetrics(p, f, msg, json, wholeJson, hints, scan.HasDigit);
             if (file.ColIngestion >= 0 && ix.UtcTicks != TimestampParser.Unknown)
             {
                 long t; TsKind k; string why;
@@ -603,6 +865,14 @@ namespace Cwl
             return p;
         }
 
+        private bool MaybeContinuation(string msg)
+        {
+            if (!_c.IsDefaultContinuation) return true;
+            if (msg.Length < 4) return false;
+            char c = msg[0];
+            return c == ' ' || c == '\t' || c == '.' || c == 'C' || c == 'S' || c == '\r' || c == '\n';
+        }
+
         /// <summary>取り込み遅延を表す指標の番号 (RuleSet.Metrics の添字)。Loader が設定する。</summary>
         public ushort IngestionMetric = ushort.MaxValue;
 
@@ -618,14 +888,15 @@ namespace Cwl
             p.Metrics.Add(m);
         }
 
-        private void ExtractMetrics(ParsedRecord p, string[] f, string msg, bool json, ulong hints)
+        private void ExtractMetrics(ParsedRecord p, string[] f, string msg, bool json, bool wholeJson, ulong hints, bool hasDigit)
         {
             double v;
+            bool explicitUnit;
             for (int i = 0; i < _metricColumns.Count; i++)
             {
                 FileMetricColumn c = _metricColumns[i];
                 string s = Field(f, c.Column);
-                if (!Text.IsNullLike(s) && TryNumber(s, c.Factor, out v)) AddMetric(p, c.Metric, v, c.Assumed);
+                if (!Text.IsNullLike(s) && TryNumber(s, c.Factor, c.IsTime, out v, out explicitUnit)) AddMetric(p, c.Metric, v, c.Assumed && !explicitUnit);
             }
             if (json)
             {
@@ -634,24 +905,27 @@ namespace Cwl
                     JsonField jf = _json.Fields[i];
                     if (jf.Kind != 'n' && jf.Kind != 's') continue;
                     if (jf.Key.Length > 64) continue;
-                    MetricName mn;
+                    CompiledEnricherRules.MetricName mn;
                     string key = jf.Key;
-                    if (!_metricNames.TryGetValue(JsonDocument.NormalizeName(key), out mn))
+                    if (!_c.MetricNames.TryGetValue(JsonDocument.NormalizeName(key), out mn))
                     {
                         int dot = key.LastIndexOf('.'); // 入れ子の場合は末端の名前でも照合する
-                        if (dot < 0 || !_metricNames.TryGetValue(JsonDocument.NormalizeName(key.Substring(dot + 1)), out mn)) continue;
+                        if (dot < 0 || !_c.MetricNames.TryGetValue(JsonDocument.NormalizeName(key.Substring(dot + 1)), out mn)) continue;
                     }
-                    if (TryNumber(jf.Value, mn.Factor, out v)) AddMetric(p, mn.Metric, v, mn.Assumed);
+                    if (TryNumber(jf.Value, mn.Factor, mn.IsTime, out v, out explicitUnit)) AddMetric(p, mn.Metric, v, mn.Assumed && !explicitUnit);
                 }
             }
-            if ((p.Metrics != null && json) || !HasDigit(msg)) return;
-            for (int i = 0; i < _metricRegex.Length; i++)
+            if ((p.Metrics != null && wholeJson) || !hasDigit) return;
+            int[] metricBits = _c.MetricHintBit;
+            for (int i = 0; i < metricBits.Length; i++)
             {
-                if ((hints & (1UL << (_rules.IdRules.Count + i))) == 0) continue;
-                for (int k = 0; k < _metricRegex[i].Length; k++)
+                int hbit = metricBits[i];
+                if (hbit < 0 || (hints & (1UL << hbit)) == 0) continue;
+                Regex[] rxList = _c.GetMetricRegex(i);
+                for (int k = 0; k < rxList.Length; k++)
                 {
                     Match m;
-                    try { m = _metricRegex[i][k].Match(msg); }
+                    try { m = rxList[k].Match(msg); }
                     catch (RegexMatchTimeoutException) { _timeouts++; continue; }
                     if (!m.Success) continue;
                     double factor = 1;
@@ -661,48 +935,29 @@ namespace Cwl
                         TimeUnits.TryFactor(_rules.Metrics[i].DefaultUnit, out factor);
                         assumed = true;
                     }
-                    if (TryNumber(m.Groups["value"].Value, factor, out v)) { AddMetric(p, (ushort)i, v, assumed); break; }
+                    if (TryNumber(m.Groups["value"].Value, factor, false, out v, out explicitUnit)) { AddMetric(p, (ushort)i, v, assumed); break; }
                 }
             }
         }
 
-        private static bool HasDigit(string s)
-        {
-            for (int i = 0; i < s.Length; i++) if (s[i] >= '0' && s[i] <= '9') return true;
-            return false;
-        }
-
-        private static bool TryNumber(string s, double factor, out double v)
+        private static bool TryNumber(string s, double factor, bool allowUnitSuffix, out double v, out bool hadExplicitUnit)
         {
             v = 0;
+            hadExplicitUnit = false;
             string t = s.Trim();
             double unit = factor;
             if (!double.TryParse(t, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out v))
             {
+                if (!allowUnitSuffix) return false;
                 // 「123ms」「1.5 s」のように単位が付いた値
                 int e = 0;
                 while (e < t.Length && ((t[e] >= '0' && t[e] <= '9') || t[e] == '.' || t[e] == ',')) e++;
                 if (e == 0 || e == t.Length || !TimeUnits.TryFactor(t.Substring(e), out unit)) return false;
                 if (!double.TryParse(t.Substring(0, e), NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out v)) return false;
+                hadExplicitUnit = true;
             }
             v *= unit;
             return !double.IsNaN(v) && !double.IsInfinity(v);
-        }
-
-        /// <summary>{"log":"{...}"} のように JSON が文字列として入れ子になっている場合、内側も平坦化する。</summary>
-        private void ExpandNested()
-        {
-            for (int i = 0; i < _json.Fields.Count && i < 50; i++)
-            {
-                JsonField f = _json.Fields[i];
-                if (f.Kind != 's' || f.Value.Length < 2 || f.Value[0] != '{') continue;
-                if (!(JsonDocument.NameEquals(f.Key, "log") || JsonDocument.NameEquals(f.Key, "message") || JsonDocument.NameEquals(f.Key, "msg"))) continue;
-                JsonDocument inner = new JsonDocument();
-                if (!inner.TryParse(f.Value, 0)) continue;
-                List<JsonField> add = new List<JsonField>(inner.Fields);
-                _json.Fields.InsertRange(0, add); // 内側のフィールドを優先して参照する
-                return;
-            }
         }
 
         private string FindId(int rule)
@@ -718,7 +973,7 @@ namespace Cwl
                 string key = _json.Fields[k].Key;
                 int dot = key.LastIndexOf('.');
                 int id;
-                if (dot > 0 && _idNames.TryGetValue(JsonDocument.NormalizeName(key.Substring(dot + 1)), out id) && id == rule && !Text.IsNullLike(_json.Fields[k].Value)) return _json.Fields[k].Value;
+                if (dot > 0 && _c.IdNames.TryGetValue(JsonDocument.NormalizeName(key.Substring(dot + 1)), out id) && id == rule && !Text.IsNullLike(_json.Fields[k].Value)) return _json.Fields[k].Value;
             }
             return null;
         }

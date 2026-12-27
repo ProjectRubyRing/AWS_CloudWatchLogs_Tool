@@ -13,6 +13,18 @@ Describe 'マスキング' {
     foreach ($c in $cases) { It "「$($c[0])」の機密部分を伏せる" { $r = $m.Mask($c[0]); foreach ($x in $c[1..9]) { if ($x) { Assert-True (-not $r.Contains($x)) "「$x」が残っています: $r" } } }.GetNewClosure() }
     It '通常のログを伏せすぎない' { foreach ($t in '2026-12-26 10:00:00.123 INFO version 1.2.3 build 10.0.26100', 'duration=10047ms status=500 task=12', 'java.lang.IllegalStateException: UT005023', 'at io.undertow.Undertow$1.run(Undertow.java:123)', 'Password reset completed', '12:34:56 add::name', '4.8.1.0.2') { Assert-Equal $t $m.Mask($t) } }
     It '番号付きの置き換えでは、同じ値に同じ番号を付ける' { $x = New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true; numbered = $true } }); Assert-Equal '[IP-1] [IP-2] [IP-1]' $x.Mask('192.0.2.1 192.0.2.2 192.0.2.1'); Assert-Equal '[IP-2]' $x.Mask('192.0.2.2') }
+    It '番号付きの置き換えで既発行トークンが後続の規則に二重置換されず、Learn で番号が飛ばない' {
+        $x = New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true; numbered = $true } })
+        $r = $x.Mask('aws_session_token=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY')
+        Assert-Equal 'aws_session_token=[AWS-SECRET-1]' $r
+        $p = Write-TestFile (Join-Path $dir 'learn-num.csv') "@timestamp,@message${n}2026-12-26 01:00:00,ERROR JSESSIONID=SESS12345678 from 192.0.2.10"
+        $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true; numbered = $true }; search = @{ expression = 'SESS12345678' } }
+        try {
+            Import-Module (Join-Path $root 'src\EvidenceManager.psm1')
+            $mk = Get-CwlSessionMasker $s
+            Assert-Equal '[IP-1]' $mk.Mask('192.0.2.99')
+        } finally { Close-CwlSession $s }
+    }
     It '照合が終わらない規則では、原文を出さずに全体を伏せる' { $x = New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true; customPatterns = @('^(a+)+$') } }); $r = $x.Mask(('a' * 60) + '!'); Assert-Match '^\[MASKED' $r; Assert-Equal 1 $x.Timeouts }
     It '誤った規則は、出力を始める前にエラーにする' { Assert-Throws { New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true; customPatterns = @('(') } }) } '正規表現が不正' }
     It '項目名と値が別のセルに分かれていても、項目名から機密と判断して値の全体を伏せる' {
@@ -31,11 +43,61 @@ Describe 'マスキング' {
             $all = ($t -join '|') + $cond.Search + [Cwl.JsonTree]::Write((New-CwlManifest $s)); Assert-True (-not $all.Contains($sid)) $all; Assert-True (-not $all.Contains('p@ss')) $all; Assert-Match 'memo' $all
         } finally { Close-CwlSession $s }
     }
+    It '機密列の値に空白があっても、合成した本文やエラーの抜粋に一部を残さない' {
+        Import-Module (Join-Path $root 'src\EvidenceManager.psm1')
+        Import-Module (Join-Path $root 'src\Findings.psm1')
+        $p = Write-TestFile (Join-Path $dir 'composite.csv') "@timestamp,level,password,note${n}2026-12-26 12:00:00,ERROR,alpha beta gamma,public"
+        $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true } }
+        try {
+            $masker = Get-CwlSessionMasker $s
+            $rows = New-Object Cwl.RowSource $s.Load, $s.Filter, (New-Object Cwl.DisplayClock $s.DisplayZone), $masker, 32000, 'x'
+            try {
+                $seqs = [int[]]@(0); $cols = [string[]]@('message', 'col:password')
+                $csv = Join-Path $dir 'composite-out.csv'
+                [void]$rows.WriteCsv($csv, $seqs, $cols, $cols, $null)
+                $excel = $rows.Rows($seqs, 0, 1, $cols, 1)
+                $summary = (Get-CwlFindings $s -Masker $masker).Observations -join ' '
+                $text = Get-Content -LiteralPath $csv -Encoding UTF8 -Raw
+                Assert-Match 'note=public' $text
+                Assert-Match 'note=public' $excel[0, 0]
+                Assert-Match 'MASKED' $excel[0, 1]
+                Assert-True (("$text $($excel[0, 0]) $summary") -notmatch 'alpha|beta|gamma')
+                Assert-Match 'alpha beta gamma' $rows.Record(0).Message
+            } finally { $rows.Dispose() }
+        } finally { Close-CwlSession $s }
+    }
+    It '独自のマスキング規則を 1～2 文字の値にも適用する' {
+        $x = New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true; customPatterns = @('^X{1,2}$') } })
+        Assert-Match 'MASKED' $x.Mask('X')
+        Assert-Match 'MASKED' $x.Mask('XX')
+        Assert-Equal 'XY' $x.Mask('XY')
+    }
     It '既定では無効' { Assert-Equal $null (New-CwlMasker (Get-CwlConfig)) }
 }
 
 Describe '数式・制御文字への対策' {
     foreach ($t in '=1+1', '+1', '-1', '@SUM(A1)', "'x", "=cmd|' /C calc'!A0") { It "「$t」を文字列として扱う" { Assert-Equal "'$t" ([Cwl.CellText]::Guard($t)) }.GetNewClosure() }
+    It 'CSV の見出しにも数式対策とマスキングを適用する' {
+        Import-Module (Join-Path $root 'src\ExcelExporter.psm1')
+        $p = Write-TestFile (Join-Path $dir 'header.csv') "@timestamp,@message,=1+2,192.0.2.2${n}2026-12-26 01:00:00,INFO ok,a,b"
+        $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true } }
+        try {
+            $f = Export-CwlCsv -Session $s -Rows $null -Key 'matched' -Seqs @(0) -BasePath (Join-Path $dir 'headers.xlsx')
+            $header = Get-Content -LiteralPath $f -Encoding UTF8 -TotalCount 1
+            Assert-Match "'=1\+2" $header
+            Assert-True (-not $header.Contains('192.0.2.2'))
+        } finally { Close-CwlSession $s }
+    }
+    It 'CSV の出力をキャンセルしても不完全なファイルを残さない' {
+        Import-Module (Join-Path $root 'src\ExcelExporter.psm1')
+        $p = Write-TestFile (Join-Path $dir 'input.csv') "@timestamp,@message${n}2026-12-26 01:00:00,INFO ok"
+        $s = Invoke-TestAnalysis $p
+        try {
+            $s.Progress.Cancel()
+            Assert-Throws { Export-CwlCsv -Session $s -Rows $null -Key 'matched' -Seqs @(0) -BasePath (Join-Path $dir 'cancel.xlsx') }
+            Assert-Equal 0 @(Get-ChildItem -LiteralPath $dir -Filter 'cancel*').Count
+        } finally { Close-CwlSession $s }
+    }
     It '通常の文字列は変更しない' { Assert-Equal 'a=b' ([Cwl.CellText]::Guard('a=b')); Assert-Equal '' ([Cwl.CellText]::Guard('')) }
     It '制御文字を見える記号に置き換え、壊れた文字を補う' { Assert-Equal "a`nb`nc    d$([char]0x241B)[0m$([char]0x2400)" ([Cwl.CellText]::Normalize("a`r`nb`rc`td$([char]27)[0m$([char]0)")); Assert-Equal "$([char]0xFFFD)x" ([Cwl.CellText]::Normalize("$([char]0xD800)x")); Assert-Equal '😀' ([Cwl.CellText]::Normalize('😀')) }
     It 'CSV 出力でも、数式として解釈される値を保護し、元に戻せる' {
@@ -66,9 +128,120 @@ Describe '設定' {
         $c = Get-CwlConfig -Path $p -Override @{ search = @{ pattern = 'y' } } -Warnings $w; Assert-Equal 'y' $c.search.pattern; Assert-Equal 'omit' $c.excel.sheets.cover; Assert-Equal 'show' $c.excel.sheets.summary; Assert-Match 'tpyo' ($w -join ' ')
     }
     It '型や値の誤りを項目名とともに示す' { foreach ($o in @(@{ dedup = 'x' }, 'dedup'), @(@{ search = @{ regexTimeoutMs = 'a' } }, 'regexTimeoutMs'), @(@{ search = @{ regex = 'yes' } }, 'search.regex'), @(@{ excel = @{ cellLimit = 99999 } }, 'cellLimit'), @(@{ input = 1 }, 'input'), @(@{ analysis = @{ intervalSeconds = 0.5 } }, '1 秒単位')) { Assert-Throws { Get-CwlConfig -Override $o[0] } $o[1] } }
+    It '集計件数の設定は小数や負数、処理不能なゼロを受け付けない' {
+        foreach ($item in @(@{ analysis = @{ slowRecords = -1 } }, 'slowRecords'), @(@{ analysis = @{ topErrors = 0 } }, 'topErrors'), @(@{ anomaly = @{ maxGaps = 0 } }, 'maxGaps'), @(@{ anomaly = @{ minCount = 0 } }, 'minCount'), @(@{ analysis = @{ maxBuckets = 10.5 } }, 'maxBuckets'), @(@{ logging = @{ keepDays = -1 } }, 'keepDays'), @(@{ anomaly = @{ zScore = [double]::NaN } }, 'zScore')) {
+            Assert-Throws { Get-CwlConfig -Override $item[0] } $item[1]
+        }
+    }
     It '壊れた JSON は位置を示すエラーにする' { $p = Write-TestFile (Join-Path $dir 'bad.json') "{ ""a"": 1,`n ""b"": }"; Assert-Throws { Read-CwlJson $p } 'bad\.json.*(行|2)' }
     It '書き出した設定を読み込むと同じ内容になる' { $c = Get-CwlConfig -Override @{ search = @{ conditions = @(@{ value = "a""\`n日本語"; group = 2 }) } }; $p = Join-Path $dir 'r.json'; Write-CwlJson $p $c; $d = Get-CwlConfig -Path $p; Assert-Equal "a""\`n日本語" $d.search.conditions[0].value; Assert-Equal ([Cwl.JsonTree]::Write($c)) ([Cwl.JsonTree]::Write($d)) }
     It 'すべてのプリセット・レベル・正規化の規則をコンパイルできる' { $r = Get-TestRules; Assert-Equal @((Read-CwlJson (Join-Path $root 'config\analysis-presets.json')).presets).Count $r.Presets.Count; Assert-Equal @((Read-CwlJson (Join-Path $root 'config\log-level-rules.json')).rules | Where-Object { $_.enabled }).Count $r.LevelRules.Count; Assert-True ($null -ne (New-CwlNormalizationRules)) }
+}
+
+Describe 'Excel の起動診断' {
+    $designer = Import-Module (Join-Path $root 'src\ExcelDesigner.psm1') -PassThru
+    It '制限付きの実行環境で COM 起動が失敗したら、通常のデスクトップでの診断を案内する' {
+        $cause = [Runtime.InteropServices.COMException]::new('Server execution failed', 0x80080005)
+        $wrapper = [InvalidOperationException]::new('wrapper', $cause)
+        $failure = & $designer { param($ex) New-CwlExcelStartException $ex $true } $wrapper
+        Assert-Equal 'EXCEL_START' $failure.Code
+        Assert-True ([object]::ReferenceEquals($wrapper, $failure.InnerException))
+        Assert-Match '通常のデスクトップ.*-CheckExcel.*0x80080005' $failure.Message
+    }
+    It 'クラス未登録とアクセス拒否を区別し、不明なエラーでは元のメッセージを残す' {
+        foreach ($case in @(@(0x80040154, '登録されていません'), @(0x80070005, '拒否'), @(0x80004005, 'unknown failure'))) {
+            $cause = [Runtime.InteropServices.COMException]::new('unknown failure', $case[0])
+            $failure = & $designer { param($ex) New-CwlExcelStartException $ex $false } $cause
+            Assert-Match $case[1] $failure.Message
+            Assert-Match $case[0].ToString('X8') $failure.Message
+        }
+    }
+    It '起動時の注意事項は許容し、確認後にブックを閉じる。終了に失敗した場合は成功扱いしない' {
+        $state = @{ Stopped = 0; Fail = $false }
+        & $designer {
+            param($state)
+            function Start-CwlExcel {
+                $w = New-Object 'System.Collections.Generic.List[string]'
+                $w.Add('プリンター未設定')
+                return @{ App = @{ Version = '16.0' }; Warnings = $w }
+            }
+            function Stop-CwlExcel($ctx) {
+                $state.Stopped++
+                if ($state.Fail) { $ctx.Warnings.Add('終了失敗') }
+            }
+            Test-CwlExcelStartup -Quiet
+            $state.Fail = $true
+            try { Test-CwlExcelStartup -Quiet }
+            catch [Cwl.CwlException] { $state.Code = $_.Exception.Code; $state.Message = $_.Exception.Message }
+        } $state
+        Assert-Equal 2 $state.Stopped
+        Assert-Equal 'EXCEL_STOP' $state.Code
+        Assert-Equal '終了失敗' $state.Message
+    }
+}
+
+Describe '出力の確定と実行記録' {
+    Import-Module (Join-Path $root 'src\ExcelExporter.psm1')
+    Import-Module (Join-Path $root 'src\EvidenceManager.psm1')
+    It '続きのブックも上書き指定がない限り既存ファイルを保護する' {
+        $dest = Write-TestFile (Join-Path $dir '続き.xlsx') 'original'
+        $x = @{ Session = @{ Config = Get-CwlConfig }; Notices = (New-Object 'System.Collections.Generic.List[string]') }
+        $tmp = Write-TestFile (Join-Path $dir 'tmp.xlsx') 'new'
+        $module = Get-Module ExcelExporter
+        $other = & $module { param($x, $tmp, $dest) Move-CwlWorkbookFile $x $tmp $dest } $x $tmp $dest
+        Assert-Equal 'original' ([IO.File]::ReadAllText($dest))
+        Assert-Equal 'new' ([IO.File]::ReadAllText($other))
+        $x.Session.Config.excel.overwrite = $true
+        $tmp = Write-TestFile (Join-Path $dir 'tmp.xlsx') 'updated'
+        # 書き込み可能でも、ファイルの置換に必要な権限がない環境がある。
+        $a = Write-TestFile (Join-Path $dir 'probe-a') 'new'
+        $b = Write-TestFile (Join-Path $dir 'probe-b') 'old'
+        $canReplace = $true
+        try { [IO.File]::Replace($a, $b, [System.Management.Automation.Language.NullString]::Value) }
+        catch [UnauthorizedAccessException] { $canReplace = $false }
+        $saved = & $module { param($x, $tmp, $dest) Move-CwlWorkbookFile $x $tmp $dest } $x $tmp $dest
+        Assert-Equal 'updated' ([IO.File]::ReadAllText($saved))
+        if ($canReplace) { Assert-Equal $dest $saved }
+        else {
+            Assert-Equal 'original' ([IO.File]::ReadAllText($dest))
+            Assert-True ($dest -ne $saved)
+            Assert-Equal 2 $x.Notices.Count
+        }
+    }
+    It '部分成功を記録し、同名の実行記録を残し、出力ファイルのハッシュを照合できる' {
+        $p = Write-TestFile (Join-Path $dir 'manifest.csv') "@timestamp,@message${n}2026-12-26 01:00:00,INFO ok"
+        $s = Invoke-TestAnalysis $p
+        try {
+            $base = Join-Path $dir '同一名'
+            $first = Write-CwlManifest $s @($p) $base
+            $s.Analysis.RegexTimeouts = 1
+            $second = Write-CwlManifest $s @($p) $base
+            Assert-Equal 'Success' (Read-CwlJson $first).run.status
+            $m = Read-CwlJson $second
+            Assert-Equal 'Partial' $m.run.status
+            Assert-Match '正規表現' ($m.warnings -join ' ')
+            Assert-Equal $s.Load.Store.Files[0].Probe.Sha256 $m.outputs[0].sha256
+            $s.Analysis.RegexTimeouts = 0; $s.Load.RegexTimeouts = 1
+            Assert-True (Test-CwlPartial $s)
+        } finally { Close-CwlSession $s }
+    }
+    It '長文の参照番号はブックごとに振り直し、同じブックでは重複させない' {
+        $long = 'あ' * 500
+        $p = Write-TestFile (Join-Path $dir 'long.csv') "@timestamp,@message${n}2026-12-26 01:00:00,INFO $long"
+        $s = Invoke-TestAnalysis $p
+        try {
+            $rows = New-Object Cwl.RowSource $s.Load, $s.Filter, (New-Object Cwl.DisplayClock $s.DisplayZone), $null, 200, '長文'
+            try {
+                foreach ($book in 1, 2) {
+                    $rows.BeginWorkbook()
+                    Assert-Equal 0 $rows.LongTexts.Count
+                    [void]$rows.Rows([int[]]@(0, 0), 0, 2, [string[]]@('message'), 1)
+                    Assert-Equal 1 $rows.LongTexts.Count
+                    Assert-Equal "INFO $long" (-join @($rows.LongTextParts($rows.LongTexts[0]) | ForEach-Object { $_[3] }))
+                }
+            } finally { $rows.Dispose() }
+        } finally { Close-CwlSession $s }
+    }
 }
 
 Describe '入力パスの扱い' {

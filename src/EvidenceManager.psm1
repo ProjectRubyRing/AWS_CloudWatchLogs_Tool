@@ -42,9 +42,14 @@ function Get-CwlSessionMasker {
         if ($null -ne $Session.Filter.Spec.Search) { foreach ($t in $Session.Filter.Spec.Search.Terms) { $values.Add($t.Value) } }
         foreach ($e in $Session.Filter.Spec.Excludes) { $values.Add($e.Value) }
         foreach ($i in @($Session.Config.correlation.ids)) { if ($i) { $values.Add([string]$i) } }
-        $views = New-Object 'System.Collections.Generic.List[int[]]'
-        foreach ($k in 'displayed', 'excluded', 'unmatched') { $views.Add([Cwl.FilterEngine]::View($Session.Load, $k)) }
-        $m.Learn($values, $Session.Load, $views, 20000)
+        if ($values.Count) {
+            $limit = 20000
+            $views = New-Object 'System.Collections.Generic.List[int[]]'
+            foreach ($k in 'displayed', 'excluded', 'unmatched') {
+                if ($Session.Filter.$k -gt 0) { $views.Add([Cwl.FilterEngine]::View($Session.Load, $k, $limit)) }
+            }
+            $m.Learn($values, $Session.Load, $views, $limit)
+        }
     }
     $Session.Masker = $m; $Session.MaskerKey = $key
     return $m
@@ -52,7 +57,8 @@ function Get-CwlSessionMasker {
 
 function Get-CwlFileHash {
     param([Parameter(Mandatory)][string]$Path)
-    return [Cwl.FileProbe]::Full($Path, $null).Sha256
+    # 出力ファイルには CSV の文字コード判定・改行の集計は不要。
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 }
 
 function Get-CwlConditionText {
@@ -69,7 +75,8 @@ function Get-CwlConditionText {
     if ($null -ne $spec.TimeOfDayStart -or $null -ne $spec.TimeOfDayEnd) {
         $a = if ($null -ne $spec.TimeOfDayStart) { ([TimeSpan][long]$spec.TimeOfDayStart).ToString('hh\:mm\:ss\.fff') } else { '00:00:00.000' }
         $b = if ($null -ne $spec.TimeOfDayEnd) { if ([long]$spec.TimeOfDayEnd -ge [TimeSpan]::TicksPerDay) { '24:00:00.000' } else { ([TimeSpan][long]$spec.TimeOfDayEnd).ToString('hh\:mm\:ss\.fff') } } else { '24:00:00.000' }
-        $tod = "毎日 $a 以降、$b $end"
+        $timeEnd = if ($spec.TimeOfDayEndInclusive) { '以前' } else { 'より前' }
+        $tod = "毎日 $a 以降、$b $timeEnd"
         if ($null -ne $spec.TimeOfDayStart -and $null -ne $spec.TimeOfDayEnd -and [long]$spec.TimeOfDayStart -gt [long]$spec.TimeOfDayEnd) { $tod += ' (日をまたぐ時間帯)' }
     }
     return [pscustomobject]@{
@@ -97,20 +104,21 @@ function New-CwlManifest {
     $files = New-Object 'System.Collections.Generic.List[object]'
     foreach ($f in $Session.Load.Store.Files) {
         $map = [ordered]@{}
-        foreach ($c in $f.Format.Columns) { if ($c.Role) { $map[$c.Role] = $c.Name } }
+        foreach ($c in $f.Format.Columns) { if ($c.Role) { $map[$c.Role] = & $mask $c.Name } }
         $probe = $f.Probe
         $files.Add([ordered]@{
-                name = (& $mask $f.Name); label = (& $mask $f.Label); error = $f.FatalError
+                name = (& $mask $f.Name); label = (& $mask $f.Label); error = (& $mask $f.FatalError)
                 size = $(if ($probe) { $probe.Size } else { $null }); lastWriteUtc = $(if ($probe) { $probe.LastWriteUtc } else { $null }); sha256 = $(if ($probe) { $probe.Sha256 } else { $null })
                 encoding = $(if ($probe) { $probe.EncodingLabel } else { '' }); encodingBasis = $(if ($probe) { $probe.EncodingBasis } else { '' })
-                format = $f.Format.Summary; formatConfidence = $f.Format.Confidence; delimiter = $f.Format.DelimiterLabel; hasHeader = $f.Format.HasHeader; mapping = $map; mappingOverridden = $f.MappingOverridden
+                inputTimeZone = $f.Spec.InputTimeZone.Id; inputTimeZoneAssumed = $f.Spec.InputTimeZoneAssumed
+                format = (& $mask $f.Format.Summary); formatConfidence = $f.Format.Confidence; delimiter = $f.Format.DelimiterLabel; hasHeader = $f.Format.HasHeader; mapping = $map; mappingOverridden = $f.MappingOverridden
                 records = $f.TotalRecords; valid = $f.ValidRecords; unparsable = $f.ErrorRecords; timestampFailures = $f.TimestampFailures; aggregated = $f.IsAggregated
             })
     }
     $flt = $Session.Filter; $a = $Session.Analysis
     $cond = Get-CwlConditionText $Session
     $out = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($p in $OutputFiles) { if (Test-Path -LiteralPath $p) { $i = Get-Item -LiteralPath $p; $out.Add([ordered]@{ name = $i.Name; size = $i.Length; sha256 = (Get-CwlFileHash $p) }) } }
+    foreach ($p in $OutputFiles) { if (Test-Path -LiteralPath $p) { $i = Get-Item -LiteralPath $p; $out.Add([ordered]@{ name = (& $mask $i.Name); size = $i.Length; sha256 = (Get-CwlFileHash $p) }) } }
     $levels = [ordered]@{}
     for ($i = 9; $i -ge 0; $i--) { $levels[[Cwl.Levels]::Name($i)] = $a.LevelCounts[$i] }
     $clock = New-Object Cwl.DisplayClock $Session.DisplayZone
@@ -122,11 +130,12 @@ function New-CwlManifest {
             search = $cond.Search; timeRange = $cond.TimeRange; timeOfDay = $cond.TimeOfDay; unknownTimestamp = $cond.Unknown
             excludesEnabled = $flt.Spec.ExcludesEnabled; excludes = @($flt.Rules | ForEach-Object { $_.Rule.Describe($masker) }); dedup = [string]$flt.Spec.Dedup
             inputTimeZone = $Session.InputZone.Id; inputTimeZoneAssumed = $Session.InputZoneAssumed; displayTimeZone = $Session.DisplayZone.Id
-            interval = $(if ($a.Series) { $a.Series.IntervalLabel } else { '' }); target = $a.Options.Target; percentile = [string]$a.Options.Percentile; thresholds = (Get-CwlThresholdText $Session); masking = [bool]$Session.Config.masking.enabled
+            interval = $(if ($a.Series) { $a.Series.IntervalLabel } else { '' }); target = $a.Options.Target; percentile = [string]$a.Options.Percentile; thresholds = (& $mask (Get-CwlThresholdText $Session)); masking = [bool]$Session.Config.masking.enabled
         }
         counts     = [ordered]@{
             total = $Session.Load.TotalRecords; valid = $Session.Load.ValidRecords; unparsable = $Session.Load.ErrorRecords; aggregateRows = $Session.Load.AggregateRows
             duplicateRemoved = $flt.Duplicate; outOfRange = $flt.OutOfRange; noTimestamp = $flt.NoTimestamp; inRange = $flt.InRange; matched = $flt.Matched; unmatched = $flt.Unmatched; excluded = $flt.Excluded; displayed = $flt.Displayed
+            analysisTarget = $a.Total; unknownTimeInTarget = $a.NoTime
             population = $flt.Population; error = $a.Error; warn = $a.Warn; levels = $levels; errorEvents = $a.ErrorEvents; errorKinds = $a.ErrorKinds
             duplicateCandidates = [ordered]@{ byId = $Session.Load.DuplicateById; acrossFiles = $Session.Load.DuplicateAcrossFiles; repeatInFile = $Session.Load.RepeatInFile }
         }
@@ -134,6 +143,30 @@ function New-CwlManifest {
         warnings   = @(Get-CwlSessionWarnings $Session | ForEach-Object { & $mask $_ })
         outputs    = $out.ToArray()
     }
+}
+
+function Test-CwlPartial {
+    param([Parameter(Mandatory)]$Session)
+    return $Session.Load.FailedFiles -gt 0 -or $Session.Load.ErrorRecords -gt 0 -or $Session.Load.RegexTimeouts -gt 0 -or $Session.Filter.RegexTimeouts -gt 0 -or $Session.Analysis.RegexTimeouts -gt 0
+}
+
+function Write-CwlManifest {
+    <# 同時実行でも別の実行記録を上書きしない。引数は拡張子を除いた出力名。 #>
+    param([Parameter(Mandatory)]$Session, [string[]]$Files, [string]$BasePath, [string]$Status)
+    if (-not $Status) { $Status = if (Test-CwlPartial $Session) { 'Partial' } else { 'Success' } }
+    $data = New-CwlManifest $Session $Files $Status
+    $tmp = Join-Path (Split-Path -Parent $BasePath) ([IO.Path]::GetRandomFileName())
+    try {
+        Write-CwlJson $tmp $data
+        for ($i = 1; $i -lt 10000; $i++) {
+            $path = if ($i -eq 1) { "$BasePath.run.json" } else { "$BasePath ($i).run.json" }
+            if ([IO.File]::Exists($path)) { continue }
+            try { [IO.File]::Move($tmp, $path); return $path }
+            catch [IO.IOException] { if (-not [IO.File]::Exists($path)) { throw } }
+        }
+        throw '実行記録を保存できません。同名のファイルが多いため、出力先またはファイル名を変更してください。'
+    }
+    finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 }
 
 function Write-CwlSessionLog {
@@ -153,4 +186,4 @@ function Write-CwlSessionLog {
     foreach ($w in (Get-CwlSessionWarnings $Session)) { Write-CwlRunLog $Log $w 'WARN' }
 }
 
-Export-ModuleMember -Function Get-CwlToolName, New-CwlRunLog, Write-CwlRunLog, Get-CwlFileHash, Get-CwlSessionMasker, Get-CwlConditionText, Get-CwlThresholdText, New-CwlManifest, Write-CwlSessionLog
+Export-ModuleMember -Function Get-CwlToolName, New-CwlRunLog, Write-CwlRunLog, Get-CwlFileHash, Get-CwlSessionMasker, Get-CwlConditionText, Get-CwlThresholdText, New-CwlManifest, Write-CwlManifest, Test-CwlPartial, Write-CwlSessionLog

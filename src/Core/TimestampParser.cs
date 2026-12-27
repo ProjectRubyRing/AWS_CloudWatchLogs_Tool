@@ -80,12 +80,14 @@ namespace Cwl
 
         private static bool FormatHasZone(string f)
         {
-            bool quoted = false;
+            char quote = '\0';
             for (int i = 0; i < f.Length; i++)
             {
-                if (f[i] == '\'') quoted = !quoted;
-                else if (f[i] == '\\') i++;
-                else if (!quoted && (f[i] == 'z' || f[i] == 'K')) return true;
+                char c = f[i];
+                if (quote != '\0') { if (c == quote) quote = '\0'; }
+                else if (c == '\'' || c == '"') quote = c;
+                else if (c == '\\') i++;
+                else if (c == 'z' || c == 'K') return true;
             }
             return false;
         }
@@ -257,10 +259,19 @@ namespace Cwl
             int h = Digits(z, ref p, 2);
             if (h < 0 || h > 14) return false;
             int m = 0;
-            if (p < z.Length && z[p] == ':') p++;
-            if (p < z.Length) { m = Digits(z, ref p, 2); if (m < 0 || m > 59) return false; }
+            bool hasColon = p < z.Length && z[p] == ':';
+            if (hasColon) p++;
+            if (p < z.Length)
+            {
+                int mStart = p;
+                m = Digits(z, ref p, 2);
+                if (m < 0 || m > 59 || p - mStart != 2) return false;
+            }
+            else if (hasColon) return false;
             if (p != z.Length) return false;
-            offset = (h * 60L + m) * TimeSpan.TicksPerMinute;
+            long totalMinutes = h * 60L + m;
+            if (totalMinutes > 840) return false;
+            offset = totalMinutes * TimeSpan.TicksPerMinute;
             if (z[0] == '-') offset = -offset;
             return true;
         }
@@ -429,6 +440,7 @@ namespace Cwl
         public long OffsetAt(long utcTicks)
         {
             if (_fixed) return _base;
+            utcTicks = Math.Max(0, Math.Min(utcTicks, DateTime.MaxValue.Ticks));
             long q = utcTicks / (TimeSpan.TicksPerMinute * 15);
             if (q == _hour) return _off;
             _off = _zone.GetUtcOffset(new DateTime(utcTicks, DateTimeKind.Utc)).Ticks;
@@ -463,7 +475,17 @@ namespace Cwl
         {
             long off = OffsetAt(utcTicks);
             long local = utcTicks + off;
-            return local - (local % intervalTicks) - off;
+            long start = local - (local % intervalTicks) - off;
+            // 区間内で夏時間が切り替わる場合、ログ時点のオフセットでは現地の区切りからずれる。
+            // 同じ時刻が 2 回現れる場合は、ログと同じオフセットの区間を優先する。
+            if (!_fixed && start >= 0)
+            {
+                long correction = off - OffsetAt(start);
+                long adjusted = start + correction;
+                if (correction != 0 && adjusted >= 0 && adjusted <= utcTicks && ToLocalTicks(adjusted) == start + off)
+                    return adjusted;
+            }
+            return start;
         }
 
         public static string OffsetLabel(TimeZoneInfo zone)

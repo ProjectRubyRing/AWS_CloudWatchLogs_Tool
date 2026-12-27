@@ -41,11 +41,18 @@ function Get-CwlSerial {
     return $X.Clock.ToLocal($Ticks).ToOADate()
 }
 
-function Get-CwlSampleRef {
+function Get-CwlSampleRefRaw {
     param($X, [int]$Seq)
     if ($Seq -lt 0) { return $null }
     $ix = $X.Load.Store.Index[$Seq]
-    return $X.Rows.Cell("$($X.Load.Store.Files[$ix.FileId].Name) #$($ix.RecordNo)")
+    return "$($X.Load.Store.Files[$ix.FileId].Name) #$($ix.RecordNo)"
+}
+
+function Get-CwlSampleRef {
+    param($X, [int]$Seq)
+    $raw = Get-CwlSampleRefRaw $X $Seq
+    if ($null -eq $raw) { return $null }
+    return $X.Rows.Cell($raw)
 }
 
 function Add-CwlReportSheet {
@@ -137,7 +144,7 @@ function Add-CwlCoverSheet {
     foreach ($f in ($s.Load.Store.Files | Select-Object -First 100)) {
         $no++
         $p = if ($f.MinTicks -ne [long]::MaxValue) { $X.Clock.Format($f.MinTicks, 'yyyy/MM/dd HH:mm:ss') + ' ～ ' + $X.Clock.Format($f.MaxTicks, 'yyyy/MM/dd HH:mm:ss') } else { '-' }
-        $rows.Add(@([double]$no, $X.Rows.Cell($f.Name), $(if ($f.FatalError) { '読み込み失敗: ' + $f.FatalError } else { $f.Format.Summary }), [double]$(if ($f.IsAggregated) { $f.ValidRecords } else { $f.TotalRecords }), $p))
+        $rows.Add(@([double]$no, $X.Rows.Cell($f.Name), $(if ($f.FatalError) { $X.Rows.Cell('読み込み失敗: ' + $f.FatalError) } else { $X.Rows.Cell($f.Format.Summary) }), [double]$(if ($f.IsAggregated) { $f.ValidRecords } else { $f.TotalRecords }), $p))
     }
     $t = Add-CwlSheetTable $X $ws $row @((New-CwlColumn 'No.' 'int'), (New-CwlColumn 'ファイル名'), (New-CwlColumn '形式'), (New-CwlColumn '件数' 'int'), (New-CwlColumn 'ログの期間' 'center')) $rows -NoFilter
     $row = $t.Next
@@ -180,19 +187,19 @@ function Add-CwlSummarySheet {
     $ws = Add-CwlReportSheet $X 'summary' 'サマリー' @(41, 41, 41, 41) $X.TargetNote
     $na = '算出不可'
     $named = @($a.Streams | Where-Object { $_.Name -ne '' }).Count
-    $duration = if ($a.HasTime) { Format-CwlDuration (($a.MaxTicks - $a.MinTicks) / 1e7) } else { $na }
+    $duration = if ($a.HasTime) { Format-CwlDuration (($a.RangeEnd - $a.RangeStart) / 1e7) } else { $na }
     $cards = @(
         @('総ログ件数', [double]$s.Load.TotalRecords, '#,##0', "有効 $(Format-CwlCount $s.Load.ValidRecords) / 解析不能 $(Format-CwlCount $s.Load.ErrorRecords)"),
         @('検索一致件数', [double]$f.Matched, '#,##0', $(if ($null -eq $f.Spec.Search) { '検索条件の指定なし (範囲内の全件)' } else { "日時範囲内の $(Format-CwlPercent $f.MatchRate)" })),
         @('表示対象件数', [double]$f.Displayed, '#,##0', '検索一致 − 除外'),
-        @('除外件数', [double]$f.Excluded, '#,##0', "検索一致のうち除外条件に該当 (該当の総数 $(Format-CwlCount $f.ExcludeHits))"),
+        @('除外件数', [double]$f.Excluded, '#,##0', "検索一致分のみ (除外条件への該当総数 $(Format-CwlCount $f.ExcludeHits) 件)"),
         @('ERROR 件数', [double]$a.Error, '#,##0', 'ERROR + CRITICAL + FATAL'),
         @('WARN 件数', [double]$a.Warn, '#,##0', 'WARN + WARNING'),
-        @('エラー率', $(if ($null -ne $a.ErrorRate) { [double]$a.ErrorRate } else { $na }), '0.00%', "ERROR 件数 ÷ 集計対象 $(Format-CwlCount $a.Total) 件"),
-        @('解析エラー件数', [double]$s.Load.ErrorRecords, '#,##0', "ほかに日時を解析できないログ $(Format-CwlCount $s.Load.TimestampFailures) 件"),
-        @('対象ログストリーム数', $(if ($named) { [double]$named } else { $na }), '#,##0', $(if ($named) { '集計対象のログを持つストリーム' } else { 'CSV にログストリームの列がない' })),
-        @('対象 ECS タスク数', $(if ($a.Tasks.Count) { [double]$a.Tasks.Count } else { $na }), '#,##0', $(if ($a.Tasks.Count) { 'ストリーム名などから識別' } else { 'タスク ID を識別できない' })),
-        @('分析対象期間', $duration, '@', $(if ($a.HasTime) { $X.Clock.Format($a.MinTicks, 'MM/dd HH:mm:ss') + ' ～ ' + $X.Clock.Format($a.MaxTicks, 'MM/dd HH:mm:ss') } else { '日時を持つログがない' })),
+        @('エラー率', $(if ($null -ne $a.ErrorRate) { [double]$a.ErrorRate } else { $na }), '0.00%', "ERROR 系の件数 ÷ 集計対象 $(Format-CwlCount $a.Total) 件"),
+        @('解析エラー件数', [double]$s.Load.ErrorRecords, '#,##0', "ほかに日時を解析できなかったログ $(Format-CwlCount $s.Load.TimestampFailures) 件"),
+        @('対象ログストリーム数', $(if ($named) { [double]$named } else { $na }), '#,##0', $(if ($named) { '集計対象のログを持つストリーム' } else { '集計対象からストリームを識別できませんでした' })),
+        @('対象 ECS タスク数', $(if ($a.Tasks.Count) { [double]$a.Tasks.Count } else { $na }), '#,##0', $(if ($a.Tasks.Count) { 'ストリーム名などから識別' } else { 'タスク ID を識別できませんでした' })),
+        @('分析対象期間', $duration, '@', $(if ($a.HasTime) { $X.Clock.Format($a.RangeStart, 'MM/dd HH:mm:ss') + ' ～ ' + $X.Clock.Format($a.RangeEnd, 'MM/dd HH:mm:ss') } else { '日時を持つログがありません' })),
         @('エラーの種類', $(if ($a.Total) { [double]$a.ErrorKinds } else { $na }), '#,##0', "エラー・例外 $(Format-CwlCount $a.ErrorEvents) 件を分類")
     )
     $row = 5
@@ -216,32 +223,34 @@ function Add-CwlSummarySheet {
         $left = Get-CwlColumnLeft $ws 2; $w = (Get-CwlColumnLeft $ws 4) - $left
         $src = Get-CwlSeriesSource $X
         [void](Add-CwlChart $c $ws $src -Title '時系列ログ件数' -Subtitle $X.ChartNote -Type column -Series @(@{ Column = 1; Style = 1 }) -Left $left -Top $band.Top -Width ($w - 5) -Height 185 -CategoryTitle '時刻' -ValueTitle '件数 (件)' -NoLegend)
-        [void](Add-CwlChart $c $ws $src -Title 'ERROR 件数の推移' -Subtitle $X.ChartNote -Type column -Series @(@{ Column = 3; Style = 0 }) -Left ($left + $w + 5) -Top $band.Top -Width ($w - 5) -Height 185 -CategoryTitle '時刻' -ValueTitle '件数 (件)' -NoLegend)
+        [void](Add-CwlChart $c $ws $src -Title 'ERROR 系件数の推移' -Subtitle $X.ChartNote -Type column -Series @(@{ Column = 3; Style = 0 }) -Left ($left + $w + 5) -Top $band.Top -Width ($w - 5) -Height 185 -CategoryTitle '時刻' -ValueTitle '件数 (件)' -NoLegend)
         $row = $band.Next
     }
     $row = Add-CwlSheetSection $X $ws $row '頻出エラー (上位 5 種類)'
     if ($a.Errors.Count -gt 0) {
         $rows = New-Object 'System.Collections.Generic.List[object]'
         foreach ($e in ($a.Errors | Select-Object -First 5)) {
-            $short = [Cwl.Text]::Ellipsis($e.Normalized, 150)
             $when = if ($e.First -ne [long]::MaxValue) { $X.Clock.Format($e.First, 'MM/dd HH:mm:ss') + ' ～ ' + $X.Clock.Format($e.Last, 'MM/dd HH:mm:ss') } else { '-' }
             $cls = if ($e.ExceptionClass) { $e.ExceptionClass + $(if ($e.DeepestCause) { "`nCaused by: " + $e.DeepestCause } else { '' }) } else { '(例外クラスなし)' }
-            $rows.Add(@($X.Rows.Cell("$($e.Rank). $short"), $X.Rows.Cell($cls), "$(Format-CwlCount $e.Count) 件 ($(Format-CwlPercent ($e.Count / $a.ErrorEvents)))", $when))
+            $rows.Add(@($X.Rows.CellExcerpt($e.FirstSeq, $e.Normalized, 150, $false, "$($e.Rank). ", $null), $X.Rows.Cell($cls), "$(Format-CwlCount $e.Count) 件 ($(Format-CwlPercent ($e.Count / $a.ErrorEvents)))", $when))
         }
         $t = Add-CwlSheetTable $X $ws $row @((New-CwlColumn '順位・メッセージ (正規化後)' 'wrap'), (New-CwlColumn '例外クラス / 最も下層の Caused by' 'wrap'), (New-CwlColumn '件数 (構成比)' 'center'), (New-CwlColumn '発生期間' 'center')) $rows -MaxLines 5 -WrapWidths @(39, 39) -NoFilter
         $row = $t.Next
     }
     else { $row = Add-CwlSheetNotice $X $ws $row 'エラー・例外に分類されるログはありません。' }
-    $row = Add-CwlSheetSection $X $ws $row '異常候補 (主なもの)' '統計的に抽出した候補です。障害や原因の確定ではありません。'
+    $row = Add-CwlSheetSection $X $ws $row '異常候補 (主なもの)' '設定した条件や統計に基づく候補です。障害の有無は関連ログと照らし合わせて判断してください。'
     $top = @($a.Anomalies | Sort-Object -Property @{ Expression = { Get-CwlAnomalyRank $_ } }, @{ Expression = 'Value'; Descending = $true } | Select-Object -First 6)
     if ($top.Count -gt 0) {
         $rows = New-Object 'System.Collections.Generic.List[object]'
-        foreach ($an in $top) { $rows.Add(@("$($an.Kind): $($an.Metric)", ($X.Clock.Format($an.From, 'MM/dd HH:mm:ss') + ' ～ ' + $X.Clock.Format($an.To, 'MM/dd HH:mm:ss')), "$(Format-CwlNumber $an.Value '#,##0.##') $($an.Unit)$(if ($null -ne $an.Limit) { " (基準 $(Format-CwlNumber $an.Limit '#,##0.##'))" })", $X.Rows.Cell("$($an.Method)。$($an.Note)"))) }
+        foreach ($an in $top) {
+            $u = if ($an.Unit -eq '%') { '%' } else { " $($an.Unit)" }
+            $rows.Add(@("$($an.Kind): $($an.Metric)", ($X.Clock.Format($an.From, 'MM/dd HH:mm:ss') + ' ～ ' + $X.Clock.Format($an.To, 'MM/dd HH:mm:ss')), "$(Format-CwlNumber $an.Value '#,##0.##')$u$(if ($null -ne $an.Limit) { " (基準 $(Format-CwlNumber $an.Limit '#,##0.##')$u)" })", $X.Rows.Cell("$($an.Method)。$($an.Note)")))
+        }
         $t = Add-CwlSheetTable $X $ws $row @((New-CwlColumn '種類'), (New-CwlColumn '期間' 'center'), (New-CwlColumn '値と基準' 'center'), (New-CwlColumn '判定方法と補足' 'wrap')) $rows -MaxLines 5 -WrapWidths @(, 39) -NoFilter
         $row = $t.Next
     }
     else { $row = Add-CwlSheetNotice $X $ws $row '条件に該当する異常候補はありません。判定できなかった項目は「13_異常検知」に記載しています。' }
-    $row = Add-CwlSheetSection $X $ws $row '追加調査が必要な事項'
+    $row = Add-CwlSheetSection $X $ws $row '次に確認すること'
     $row = (Add-CwlSheetTexts $X $ws $row $fd.FollowUps) + 1
     $row = Add-CwlSheetSection $X $ws $row '分析上の制約'
     $row = Add-CwlSheetTexts $X $ws $row $fd.Limits
@@ -284,7 +293,8 @@ function Add-CwlConditionSheet {
             @('処理時間', "読み込み $(Format-CwlNumber $s.LoadSeconds '0.00') 秒 / 検索・除外 $(Format-CwlNumber $s.FilterSeconds '0.00') 秒 / 分析 $(Format-CwlNumber $s.AnalyzeSeconds '0.00') 秒"),
             @('実行環境', "Windows PowerShell $($PSVersionTable.PSVersion) / Excel $($c.App.Version) (ビルド $($c.App.Build))"), @('出力ファイル', $X.Rows.Mask($X.FileName))) 34) + 1
     $row = Add-CwlSheetSection $X $ws $row '日時の条件'
-    $zoneText = [Cwl.DisplayClock]::Label($s.InputZone) + $(if ($s.InputZoneAssumed) { ' — 指定なしのため仮定した値。タイムゾーン情報を持つ日時と Unix Epoch には影響しません' } else { ' (利用者が指定)' })
+    $zoneText = [Cwl.DisplayClock]::Label($s.InputZone) + $(if ($s.InputZoneAssumed) { ' (既定値)' } else { ' (共通設定)' })
+    $zoneText += '。タイムゾーンの記載がない日時に適用します。ファイル別の指定がある場合はそちらを優先します。'
     $row = (Add-CwlSheetFacts $X $ws $row @(@('日時範囲', $cond.TimeRange), @('時刻の範囲', $cond.TimeOfDay), @('日時を解析できないログ', $cond.Unknown), @('入力タイムゾーン', $zoneText), @('表示タイムゾーン', [Cwl.DisplayClock]::Label($s.DisplayZone))) 34) + 1
     $row = Add-CwlSheetSection $X $ws $row '検索条件' '条件ごとの件数は、日時範囲内の全レコードに対するものです。1 件のログが複数の条件に一致した場合は、それぞれの条件に数えます。'
     $row = (Add-CwlSheetFacts $X $ws $row @(, @('条件式', $cond.Search)) 34) + 1
@@ -312,8 +322,8 @@ function Add-CwlConditionSheet {
     $lines = @(
         @('総レコード数', [double]$s.Load.TotalRecords, '有効 + 解析不能'), @('　解析不能', [double]$s.Load.ErrorRecords, 'CSV として解釈できない、または列数が一致しないもの'), @('　有効レコード', [double]$f.Valid, '以下の 6 区分のいずれか 1 つに必ず分類'),
         @('　　重複として除外', [double]$f.Duplicate, (Get-CwlDedupLabel $cfg.dedup)), @('　　日時範囲外', [double]$f.OutOfRange, '日時・時刻の条件に合わないもの'), @('　　日時不明のため対象外', [double]$f.NoTimestamp, '日時条件を指定した場合のみ'), @('　　検索不一致', [double]$f.Unmatched, '検索条件に一致しないもの'),
-        @('　　除外', [double]$f.Excluded, '検索に一致し、除外条件に該当したもの'), @('　　最終表示', [double]$f.Displayed, '検索一致 − 除外'),
-        @('検索一致件数', [double]$f.Matched, '除外 + 最終表示'), @('検索一致率', $(if ($null -ne $f.MatchRate) { [double]$f.MatchRate } else { $null }), "検索一致件数 ÷ 日時範囲内 $(Format-CwlCount $f.InRange) 件"), @('集計対象 (母集団)', [double]$a.Total, $X.TargetNote),
+        @('　　除外', [double]$f.Excluded, '検索に一致し、除外条件に該当したもの'), @('　　最終表示 (表示対象)', [double]$f.Displayed, '検索一致 − 除外'),
+        @('検索一致件数', [double]$f.Matched, '除外 + 最終表示'), @('検索一致率', $(if ($null -ne $f.MatchRate) { [double]$f.MatchRate } else { $null }), "検索一致件数 ÷ 日時範囲内 $(Format-CwlCount $f.InRange) 件"), @('集計対象件数', [double]$a.Total, $X.TargetLabel),
         @('検算: 総数 = 解析不能 + 有効', $null, ''), @('検算: 有効 = 6 区分の合計', $null, ''), @('検算: 検索一致 = 除外 + 最終表示', $null, '')
     )
     $m = New-Object 'object[,]' $lines.Count, 3
@@ -334,9 +344,9 @@ function Add-CwlConditionSheet {
     $interval = if ($null -eq $a.Series) { '時系列の集計なし' } else { $a.Series.IntervalLabel + $(if ($a.Series.Coarsened) { ' (指定の間隔では区間数が多すぎるため変更)' } elseif ($a.Series.AutoInterval) { ' (期間の長さから自動で決定)' } else { ' (利用者が指定)' }) }
     $pct = if ($o.Percentile -eq [Cwl.PercentileMethod]::Inclusive) { '線形補間 (Excel の PERCENTILE.INC と同じ)。全測定値から計算し、近似は使用しない' } else { '最近順位法 (実在する測定値を返す)。全測定値から計算し、近似は使用しない' }
     $row = Add-CwlSheetFacts $X $ws $row @(
-        @('集計対象', $X.TargetNote), @('集計間隔', $interval), @('パーセンタイル', $pct), @('標準偏差', '標本標準偏差 (n − 1 で割る。Excel の STDEV.S と同じ)'),
+        @('集計対象', $X.TargetLabel), @('集計間隔', $interval), @('パーセンタイル', $pct), @('標準偏差', '標本標準偏差 (n − 1 で割る。Excel の STDEV.S と同じ)'),
         @('重複の扱い', "$(Get-CwlDedupLabel $cfg.dedup)。候補: ID 一致 $(Format-CwlCount $s.Load.DuplicateById) 件、別ファイルと内容一致 $(Format-CwlCount $s.Load.DuplicateAcrossFiles) 件、同一ファイル内の繰り返し $(Format-CwlCount $s.Load.RepeatInFile) 件"),
-        @('測定値の閾値 (ミリ秒など、指標の単位)', (Get-CwlThresholdText $s)), @('途絶候補の閾値', "$(Format-CwlNumber $a.GapThresholdSeconds '#,##0.#') 秒"),
+        @('測定値の閾値 (指標ごとの単位)', $X.Rows.Mask((Get-CwlThresholdText $s))), @('途絶候補の閾値', "$(Format-CwlNumber $a.GapThresholdSeconds '#,##0.#') 秒"),
         @('マスキング', $(if ($null -ne $X.Masker) { '適用: ' + (($X.Masker.Rules | ForEach-Object { $_.Name }) -join '、') } else { '適用なし' }))) 34
     Complete-CwlReportSheet $X $ws ($row - 1)
     return $ws
@@ -412,7 +422,7 @@ function Add-CwlLogSheets {
         $offset = $From + $done
         $fit = $take -le [int]$c.Design.row.detailLimit
         $provider = { param($at, $n) , $X.Rows.Rows($Seqs, $offset + $at, $n, $ids, $offset + $at + 1) }.GetNewClosure()
-        $t = Add-CwlTable $c $ws 5 2 @($cols | ForEach-Object { @{ Name = $_.Name; Kind = $_.Kind } }) -RowProvider $provider -RowCount $take -Progress $X.Session.Progress -MaxLines $(if ($fit) { [int]$c.Design.row.maxLines } else { 1 }) -WrapWidths @(, [double]($cols[$messageAt].Width - 2))
+        $t = Add-CwlTable $c $ws 5 2 @($cols | ForEach-Object { @{ Name = $X.Rows.Mask($_.Name); Kind = $_.Kind } }) -RowProvider $provider -RowCount $take -Progress $X.Session.Progress -MaxLines $(if ($fit) { [int]$c.Design.row.maxLines } else { 1 }) -WrapWidths @(, [double]($cols[$messageAt].Width - 2))
         Complete-CwlReportSheet $X $ws $t.LastRow -FreezeRow 5 -FreezeColumn 4 -TitleFrom 1 -TitleTo 5
         $done += $take
     } while ($done -lt $Count)
@@ -446,11 +456,11 @@ function Add-CwlSeriesSheet {
     if ($null -eq $s) { [void](Add-CwlSheetNotice $X $ws 5 '算出不可: 日時を持つログがないため、時系列の集計はできません。'); Complete-CwlReportSheet $X $ws 6; return $ws }
     $row = Add-CwlSheetSection $X $ws 5 '要点'
     $peak = $s.Peak; $pe = $s.PeakError
-    $span = { param($b) if ($null -eq $b) { '該当なし' } else { $X.Clock.Format($b.Start, 'yyyy/MM/dd HH:mm:ss') + ' ～ ' + $X.Clock.Format($b.End, 'HH:mm:ss') } }
+    $span = { param($b) if ($null -eq $b) { '該当なし' } else { $X.Clock.Format($b.Start, 'yyyy/MM/dd HH:mm:ss') + ' ～ ' + $X.Clock.Format($b.End, 'yyyy/MM/dd HH:mm:ss') } }
     $items = @(
-        @('集計間隔', "$($s.IntervalLabel)$(if ($s.AutoInterval) { ' (自動)' })、$(Format-CwlCount $s.Buckets.Count) 区間"), @('最もログが多い時間帯', "$(& $span $peak)$(if ($peak) { " / $(Format-CwlCount $peak.Total) 件" })"), @('最も ERROR が多い時間帯', "$(& $span $pe)$(if ($pe) { " / $(Format-CwlCount $pe.Error) 件" })"),
+        @('集計間隔', "$($s.IntervalLabel)$(if ($s.AutoInterval) { ' (自動)' })、$(Format-CwlCount $s.Buckets.Count) 区間"), @('最もログが多い時間帯', "$(& $span $peak)$(if ($peak) { " / $(Format-CwlCount $peak.Total) 件" })"), @('ERROR 系が最も多い時間帯', "$(& $span $pe)$(if ($pe) { " / $(Format-CwlCount $pe.Error) 件" })"),
         @('1 区間あたりの平均件数', "$(Format-CwlNumber $s.MeanPerBucket) 件"), @('ログのない区間', "$(Format-CwlCount $s.EmptyBuckets) 区間 (停止や障害とは限りません)"),
-        @('最初 / 最後の ERROR', $(if ($a.Error -and $a.FirstError -ne [long]::MaxValue) { $X.Clock.Format($a.FirstError) + ' / ' + $X.Clock.Format($a.LastError) } else { '該当なし' })),
+        @('最初 / 最後の ERROR 系', $(if ($a.Error -and $a.FirstError -ne [long]::MaxValue) { $X.Clock.Format($a.FirstError) + ' / ' + $X.Clock.Format($a.LastError) } else { '該当なし' })),
         @('ログの間隔', $(if ($null -ne $a.IntervalMedianSeconds) { "中央値 $(Format-CwlNumber $a.IntervalMedianSeconds '#,##0.000') 秒 / P95 $(Format-CwlNumber $a.IntervalP95Seconds '#,##0.000') 秒 / 最大 $(Format-CwlNumber $a.IntervalMaxSeconds '#,##0.0') 秒" } else { '算出不可' }))
     )
     if ($null -ne $a.Ingestion) {
@@ -468,7 +478,7 @@ function Add-CwlSeriesSheet {
     [void](Add-CwlChart $c $ws $src -Title 'ERROR・WARN 件数の推移' -Subtitle $X.ChartNote -Type column -Series @(@{ Column = 3; Style = 0 }, @{ Column = 4; Style = 1; Type = 'line' }) -Left ($left + $h + 10) -Top $band.Top -Width $h -Height 235 -CategoryTitle '時刻' -ValueTitle '件数 (件)')
     $band = Add-CwlChartBand $ws $band.Next 215
     [void](Add-CwlChart $c $ws $src -Title 'ログレベル別の推移' -Subtitle $X.ChartNote -Type stacked -Series @(@{ Column = 3; Style = 0 }, @{ Column = 4; Style = 1 }, @{ Column = 5; Style = 4 }) -Left $left -Top $band.Top -Width $total -Height 215 -CategoryTitle '時刻' -ValueTitle '件数 (件)' -MaxTicks 24)
-    $row = Add-CwlSheetSection $X $ws $band.Next '時間帯別の件数'
+    $row = Add-CwlSheetSection $X $ws $band.Next '時間帯別の件数' '各区間は開始時刻を含み、終了時刻を含みません。日時不明のログは集計から除いています。「検索一致」は、集計対象のうち検索条件に一致した件数です。'
     $cols = @((New-CwlColumn '区間の開始' 'datesec'), (New-CwlColumn '区間の終了' 'datesec'), (New-CwlColumn '件数' 'int'), (New-CwlColumn '検索一致' 'int'), (New-CwlColumn 'ERROR 系' 'int'), (New-CwlColumn 'WARN 系' 'int'), (New-CwlColumn 'エラー率' 'pct'))
     foreach ($i in 9..0) { $cols += New-CwlColumn ([Cwl.Levels]::Name($i)) 'int' }
     $cols += New-CwlColumn '備考'
@@ -522,7 +532,7 @@ function Add-CwlErrorSheet {
     else {
         $chart = New-Object 'System.Collections.Generic.List[object]'
         foreach ($e in ($a.Errors | Select-Object -First 10)) {
-            $name = if ($e.ExceptionClass) { [Cwl.StackTrace]::ShortName($e.ExceptionClass) + $(if ($e.DeepestCause -and $e.DeepestCause -ne $e.ExceptionClass) { ' ← ' + [Cwl.StackTrace]::ShortName($e.DeepestCause) } else { '' }) } else { $X.Rows.Mask($e.Normalized) }
+            $name = if ($e.ExceptionClass) { [Cwl.StackTrace]::ShortName($e.ExceptionClass) + $(if ($e.DeepestCause -and $e.DeepestCause -ne $e.ExceptionClass) { ' ← ' + [Cwl.StackTrace]::ShortName($e.DeepestCause) } else { '' }) } else { $X.Rows.MaskExcerpt($e.FirstSeq, $e.Normalized) }
             $label = [Cwl.Text]::Ellipsis([Cwl.CellText]::Normalize($name).Replace("`n", ' '), 44)
             $chart.Add(@("'$($e.Rank). $label", [double]$e.Count))
         }
@@ -530,15 +540,14 @@ function Add-CwlErrorSheet {
         $height = 75 + 21 * $chart.Count
         $band = Add-CwlChartBand $ws 5 $height
         [void](Add-CwlChart $c $ws $src -Title '頻出エラーランキング (上位 10 種類)' -Subtitle $X.PeriodOnly -Type bar -Series @(@{ Column = 1; Style = 0 }) -Left (Get-CwlColumnLeft $ws 2) -Top $band.Top -Width 760 -Height $height -CategoryTitle '順位・種類' -ValueTitle '件数 (件)' -DataLabels -NoLegend)
-        $note = "$(Format-CwlCount $a.ErrorKinds) 種類、$(Format-CwlCount $a.ErrorEvents) 件。ID や時間などの可変部分を置き換えて同じ種類とみなします。間隔と連続回数は同じ種類の中で数えます。"
+        $note = "$(Format-CwlCount $a.ErrorKinds) 種類、$(Format-CwlCount $a.ErrorEvents) 件。ID や時間などの可変部分を置き換えて同じ種類とみなします。平均・最小間隔は同じ種類の発生時刻の差、最大連続回数は同一ストリーム内で同じ種類が連続発生した回数です。"
         if ($a.OtherErrorEvents -gt 0) { $note += "上位 $($a.Errors.Count) 種類以外の $(Format-CwlCount $a.OtherErrorEvents) 件は掲載していません (設定 analysis.topErrors で変更可能)。" }
         $row = Add-CwlSheetSection $X $ws $band.Next 'エラー・例外の種類別ランキング' $note
         $rows = New-Object 'System.Collections.Generic.List[object]'
         foreach ($e in $a.Errors) {
             $cls = if ($e.ExceptionClass) { "$($e.ExceptionClass)$(if ($e.DeepestCause) { "`nCaused by: $($e.DeepestCause)" })" } else { '' }
-            $raw = $e.Representative
-            if ($e.SplitTraces -gt 0) { $conf = if ($X.A.SplitConfidence.ContainsKey($e.FirstSeq)) { $X.A.SplitConfidence[$e.FirstSeq] } else { '-' }; $raw += "`n［複数レコードに分かれたスタックトレースを関連付け: $(Format-CwlCount $e.SplitTraces) 件、最初の例の確度 $conf］" }
-            $rows.Add(@([double]$e.Rank, $X.Rows.Cell($e.Normalized), $X.Rows.Cell($cls), $X.Rows.Cell($e.Code), $e.LevelLabel, [double]$e.Count, [double]($e.Count / $a.ErrorEvents), [double]$e.Matched, [double]$e.Sources.Count, (Get-CwlSerial $X $e.First), (Get-CwlSerial $X $e.Last), $(if ($null -ne $e.MeanIntervalSeconds) { [double]$e.MeanIntervalSeconds } else { $null }), [double]$e.MaxRun, $(if ($e.MinInterval -ne [long]::MaxValue) { [double]($e.MinInterval / 1e7) } else { $null }), (Get-CwlSampleRef $X $e.FirstSeq), $X.Rows.Cell($raw)))
+            $rawSuffix = if ($e.SplitTraces -gt 0) { $conf = if ($X.A.SplitConfidence.ContainsKey($e.FirstSeq)) { $X.A.SplitConfidence[$e.FirstSeq] } else { '-' }; "`n［複数レコードに分かれたスタックトレースを関連付け: $(Format-CwlCount $e.SplitTraces) 件、最初の例の確度 $conf］" } else { $null }
+            $rows.Add(@([double]$e.Rank, $X.Rows.CellExcerpt($e.FirstSeq, $e.Normalized), $X.Rows.Cell($cls), $X.Rows.Cell($e.Code), $e.LevelLabel, [double]$e.Count, [double]($e.Count / $a.ErrorEvents), [double]$e.Matched, [double]$e.Sources.Count, (Get-CwlSerial $X $e.First), (Get-CwlSerial $X $e.Last), $(if ($null -ne $e.MeanIntervalSeconds) { [double]$e.MeanIntervalSeconds } else { $null }), [double]$e.MaxRun, $(if ($e.MinInterval -ne [long]::MaxValue) { [double]($e.MinInterval / 1e7) } else { $null }), (Get-CwlSampleRef $X $e.FirstSeq), $X.Rows.CellExcerpt($e.FirstSeq, $e.Representative, 0, $false, $null, $rawSuffix)))
         }
         $t = Add-CwlSheetTable $X $ws $row @((New-CwlColumn '順位' 'int'), (New-CwlColumn 'メッセージ (正規化後)' 'wrap'), (New-CwlColumn '例外クラス / 最も下層の Caused by' 'wrap'), (New-CwlColumn 'コード' 'center'), (New-CwlColumn 'レベル' 'center'), (New-CwlColumn '件数' 'int'), (New-CwlColumn '構成比' 'pct'), (New-CwlColumn '検索一致' 'int'), (New-CwlColumn 'ストリーム数' 'int'), (New-CwlColumn '最初の発生' 'date'), (New-CwlColumn '最後の発生' 'date'), (New-CwlColumn '平均間隔 (秒)' 'num1'), (New-CwlColumn '最大連続回数' 'int'), (New-CwlColumn '最小間隔 (秒)' 'num1'), (New-CwlColumn '最初の例 (ファイル #レコード)'), (New-CwlColumn '原文の例')) $rows -MaxLines 6 -WrapWidths @(60, 44) -HeaderLines 2
         $row = $t.Next
@@ -546,17 +555,17 @@ function Add-CwlErrorSheet {
     $row = Add-CwlSheetSection $X $ws $row '例外クラス別の件数' '1 件のログに複数の例外クラスが含まれる場合、それぞれに数えます。「最も下層」は Caused by の連鎖の末端で、根本原因とは限りません。「言及のみ」はスタックトレースを伴わない INFO などのログです。'
     if ($a.Exceptions.Count) {
         $rows = New-Object 'System.Collections.Generic.List[object]'; $n = 0
-        foreach ($e in $a.Exceptions) { $n++; $rows.Add(@([double]$n, $X.Rows.Cell($e.ClassName), $X.Rows.Cell($e.SampleMessage), [double]$e.Deepest, [double]$e.Head, [double]$e.Records, [double]($e.Records / [Math]::Max([long]1, $a.Total)), [double]$e.CausedBy, [double]$e.Sources.Count, (Get-CwlSerial $X $e.First), (Get-CwlSerial $X $e.Last), [double]$e.Suppressed, [double]$e.Mention, (Get-CwlSampleRef $X $e.SampleSeq))) }
+        foreach ($e in $a.Exceptions) { $n++; $rows.Add(@([double]$n, $X.Rows.Cell($e.ClassName), $X.Rows.CellExcerpt($e.SampleSeq, $e.SampleMessage), [double]$e.Deepest, [double]$e.Head, [double]$e.Records, [double]($e.Records / [Math]::Max([long]1, $a.Total)), [double]$e.CausedBy, [double]$e.Sources.Count, (Get-CwlSerial $X $e.First), (Get-CwlSerial $X $e.Last), [double]$e.Suppressed, [double]$e.Mention, (Get-CwlSampleRef $X $e.SampleSeq))) }
         $t = Add-CwlSheetTable $X $ws $row @((New-CwlColumn 'No.' 'int'), (New-CwlColumn '例外クラス'), (New-CwlColumn '例外メッセージの例' 'wrap'), (New-CwlColumn '最も下層' 'int'), (New-CwlColumn '先頭の例外' 'int'), (New-CwlColumn '件数' 'int'), (New-CwlColumn '全体比' 'pct'), (New-CwlColumn 'Caused by' 'int'), (New-CwlColumn 'ストリーム数' 'int'), (New-CwlColumn '最初の発生' 'date'), (New-CwlColumn '最後の発生' 'date'), (New-CwlColumn 'Suppressed' 'int'), (New-CwlColumn '言及のみ' 'int'), (New-CwlColumn '例 (ファイル #レコード)')) $rows -MaxLines 3 -WrapWidths @(, 44) -HeaderLines 2
         $row = $t.Next
     }
     else { $row = Add-CwlSheetNotice $X $ws $row '例外クラス名を含むログはありません。' }
-    $row = Add-CwlSheetSection $X $ws $row '事象の検出 (分析プリセット)' '特定の文字列を含むログを数えたものです。文字列の出現だけでは原因を確定できません。config/analysis-presets.json で追加・変更できます。'
+    $row = Add-CwlSheetSection $X $ws $row '事象の検出 (分析プリセット)' 'あらかじめ定義したキーワードや正規表現に一致したログを数えたものです。文字列の出現だけでは原因を確定できません。config/analysis-presets.json で追加・変更できます。'
     if ($a.Presets.Count) {
         $rows = New-Object 'System.Collections.Generic.List[object]'; $n = 0
         foreach ($p in ($a.Presets | Sort-Object -Property @{ Expression = { if ($_.Rule.Kind -eq 'error') { 0 } else { 1 } } }, @{ Expression = 'Count'; Descending = $true })) {
             $n++; $kind = switch ($p.Rule.Kind) { 'error' { '要確認' } 'start' { '起動' } 'stop' { '停止' } default { '参考' } }
-            $rows.Add(@([double]$n, $X.Rows.Cell("$($p.Rule.Name)`n$($p.Rule.Note)"), $X.Rows.Cell("$($p.Rule.Category)`n例: $(Get-CwlSampleRef $X $p.SampleSeq)"), $kind, [double]$p.ErrorLevel, [double]$p.Count, [double]($p.Count / [Math]::Max([long]1, $a.Total)), [double]$p.Matched, [double]$p.Sources.Count, (Get-CwlSerial $X $p.First), (Get-CwlSerial $X $p.Last)))
+            $rows.Add(@([double]$n, $X.Rows.Cell("$($p.Rule.Name)`n$($p.Rule.Note)"), $X.Rows.Cell("$($p.Rule.Category)`n例: $(Get-CwlSampleRefRaw $X $p.SampleSeq)"), $kind, [double]$p.ErrorLevel, [double]$p.Count, [double]($p.Count / [Math]::Max([long]1, $a.Total)), [double]$p.Matched, [double]$p.Sources.Count, (Get-CwlSerial $X $p.First), (Get-CwlSerial $X $p.Last)))
         }
         $t = Add-CwlSheetTable $X $ws $row @((New-CwlColumn 'No.' 'int'), (New-CwlColumn '事象と確認の観点' 'wrap'), (New-CwlColumn '分類・例 (ファイル #レコード)' 'wrap'), (New-CwlColumn '性質' 'center'), (New-CwlColumn 'ERROR 系' 'int'), (New-CwlColumn '件数' 'int'), (New-CwlColumn '全体比' 'pct'), (New-CwlColumn '検索一致' 'int'), (New-CwlColumn 'ストリーム数' 'int'), (New-CwlColumn '最初の発生' 'date'), (New-CwlColumn '最後の発生' 'date')) $rows -MaxLines 6 -WrapWidths @(60, 44) -HeaderLines 2
         $row = $t.Next
@@ -664,7 +673,7 @@ function Add-CwlPerformanceSheet {
     $w = @(34, 16, 8, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11)
     $ws = Add-CwlReportSheet $X 'performance' '性能分析' $w "$($X.TargetNote) ログ件数はリクエスト件数や TPS ではありません。"
     $last = $X.Last
-    $row = Add-CwlSheetSection $X $ws 5 '測定値の統計' 'ログに記録された時間を抽出し、ミリ秒に換算しています。パーセンタイルは全測定値から計算しています。測定値が 2 件未満の標準偏差は算出できません。'
+    $row = Add-CwlSheetSection $X $ws 5 '測定値の統計' '時間はミリ秒に換算しています。「閾値超過」は設定した閾値より大きい測定値の件数です (閾値ちょうどは含みません)。標準偏差は測定値が 2 件以上ある場合に算出します。'
     if ($a.Metrics.Count -eq 0) {
         $why = if ($X.Load.HasAggregates) { '算出不可: 個々の測定値が含まれていません。集計済み CSV の値から P95 や P99 を正確に求めることはできません (CSV 内の値は集計結果のシートに記載)。' } else { '算出不可: 処理時間などの測定値がログから見つかりませんでした。列名や書式が独自の場合は、列マッピングで分析対象の数値列を指定してください。' }
         $row = Add-CwlSheetNotice $X $ws $row $why
@@ -701,16 +710,18 @@ function Add-CwlPerformanceSheet {
         $hd = New-Object 'System.Collections.Generic.List[object]'
         foreach ($b in $main.Histogram) { $hd.Add(@("'$($b.Label)", [double]$b.Count)) }
         $src = Add-CwlChartData $c "$($mname)の分布" @("区間 ($unit)", '件数') (New-CwlMatrix $hd 2)
-        [void](Add-CwlChart $c $ws $src -Title "$($mname)の分布" -Subtitle "$($X.PeriodOnly) / $(Format-CwlCount $main.All.Count) 件" -Type column -Series @(@{ Column = 1; Style = 0 }) -Left ($left + $half + 10) -Top $band.Top -Width $half -Height 235 -CategoryTitle "区間 ($unit、下限以上・上限未満)" -ValueTitle '件数 (件)' -DataLabels -NoLegend -MaxTicks 30)
+        [void](Add-CwlChart $c $ws $src -Title "$($mname)の分布" -Subtitle "$($X.PeriodOnly) / $(Format-CwlCount $main.All.Count) 件" -Type column -Series @(@{ Column = 1; Style = 0 }) -Left $(if ($timed.Count) { $left + $half + 10 } else { $left }) -Top $band.Top -Width $half -Height 235 -CategoryTitle "区間 ($unit、下限以上・上限未満)" -ValueTitle '件数 (件)' -DataLabels -NoLegend -MaxTicks 30)
         $row = $band.Next
 
-        $row = Add-CwlSheetSection $X $ws $row "$($mname)が大きいログ (上位 $($main.Slowest.Count) 件)"
-        $rows = New-Object 'System.Collections.Generic.List[object]'; $i = 0
-        foreach ($p in $main.Slowest) { $i++; $r = $X.Rows.Record($p.Key); $rows.Add(@((Get-CwlSampleRef $X $p.Key), $X.Rows.Cell($r.Source.Container), [double]$i, [double]$p.Value, $X.Rows.Cell([Cwl.Text]::Ellipsis([Cwl.Text]::FirstLine($r.Message), 400)))) }
-        # メッセージは右側の空いた列にはみ出して表示する (結合はしない)。
-        $extend = $true
-        $t = Add-CwlSheetTable $X $ws $row @((New-CwlColumn '元の位置 (ファイル #レコード)'), (New-CwlColumn 'コンテナ'), (New-CwlColumn '順位' 'int'), (New-CwlColumn "値 ($unit)" 'num1'), (New-CwlColumn 'メッセージ')) $rows -NoFilter -Extend:$extend
-        $row = $t.Next
+        if ($main.Slowest.Count) {
+            $row = Add-CwlSheetSection $X $ws $row "$($mname)が大きいログ (上位 $($main.Slowest.Count) 件)"
+            $rows = New-Object 'System.Collections.Generic.List[object]'; $i = 0
+            foreach ($p in $main.Slowest) { $i++; $r = $X.Rows.Record($p.Key); $rows.Add(@((Get-CwlSampleRef $X $p.Key), $X.Rows.Cell($r.Source.Container), [double]$i, [double]$p.Value, $X.Rows.CellExcerpt($p.Key, $r.Message, 400, $true))) }
+            # メッセージは右側の空いた列にはみ出して表示する (結合はしない)。
+            $extend = $true
+            $t = Add-CwlSheetTable $X $ws $row @((New-CwlColumn '元の位置 (ファイル #レコード)'), (New-CwlColumn 'コンテナ'), (New-CwlColumn '順位' 'int'), (New-CwlColumn "値 ($unit)" 'num1'), (New-CwlColumn 'メッセージ')) $rows -NoFilter -Extend:$extend
+            $row = $t.Next
+        }
         if ($main.Buckets.Count -gt 0) {
             $limit = 2000
             $row = Add-CwlSheetSection $X $ws $row "時間帯別の$mname" $(if ($main.Buckets.Count -gt $limit) { "先頭の $limit 区間を掲載 (全 $(Format-CwlCount $main.Buckets.Count) 区間)" } else { '測定値のない区間は省いています。' })
@@ -732,15 +743,15 @@ function Add-CwlPerformanceSheet {
     $row = Add-CwlSheetSection $X $ws $row 'リクエスト件数'
     $rid = @($a.Ids | Where-Object { $_.Id -eq 'requestId' })
     $items = @(
-        @('アクセスログ形式のレコード', $(if ($a.AccessLogRecords) { "$(Format-CwlCount $a.AccessLogRecords) 件 (メソッド・パス・ステータス、またはステータスの列を持つもの)" } else { '算出不可 (該当するログがない)' })),
-        @('重複を除いた Request ID', $(if ($rid.Count) { "$(Format-CwlCount $rid[0].Distinct) 種類 (Request ID を持つログ $(Format-CwlCount $rid[0].Records) 件)" } else { '算出不可 (Request ID を持つログがない)' })), @('TPS', '算出不可 (ログの件数はリクエスト件数と一致するとは限らないため)'))
+        @('アクセスログ形式のレコード', $(if ($a.AccessLogRecords) { "$(Format-CwlCount $a.AccessLogRecords) 件 (メソッド・パス・ステータス、またはステータスの列を持つもの)" } else { '算出不可 (該当するログがありません)' })),
+        @('重複を除いた Request ID', $(if ($rid.Count) { "$(Format-CwlCount $rid[0].Distinct) 種類 (Request ID を持つログ $(Format-CwlCount $rid[0].Records) 件)" } else { '算出不可 (Request ID を持つログがありません)' })), @('TPS', '算出不可 (ログの件数はリクエスト件数と一致するとは限らないため)'))
     $row = Add-CwlSheetFacts $X $ws $row $items 34
     if ($a.GcRecords -gt 0) {
         $row = Add-CwlSheetSection $X $ws ($row + 1) 'GC ログの基本分析' 'ヒープ使用量の増加だけではメモリリークと判断できません。'
         $gp = @($a.Metrics | Where-Object { $_.Rule.Id -eq 'gcPause' })[0]; $gh = @($a.Metrics | Where-Object { $_.Rule.Id -eq 'gcHeapAfter' }); $fg = @($a.Presets | Where-Object { $_.Rule.Id -eq 'fullGc' })
         $sum = [double]$gp.All.Mean * $gp.All.Count
         $items = @(@('GC による停止', "$(Format-CwlCount $gp.All.Count) 回、合計 $(Format-CwlNumber ($sum / 1000) '#,##0.00') 秒、最大 $(Format-CwlNumber $gp.All.Max '#,##0.0') ms"), @('Full GC に関するログ', $(if ($fg.Count) { "$(Format-CwlCount $fg[0].Count) 件" } else { '0 件' })))
-        if ($gh.Count) { $items += , @('GC 後のヒープ使用量', "最小 $(Format-CwlNumber $gh[0].All.Min '#,##0') MB / 最大 $(Format-CwlNumber $gh[0].All.Max '#,##0') MB。前半の平均 $(if ($gh[0].FirstHalf.Mean) { Format-CwlNumber $gh[0].FirstHalf.Mean '#,##0' } else { '-' }) MB、後半の平均 $(if ($gh[0].SecondHalf.Mean) { Format-CwlNumber $gh[0].SecondHalf.Mean '#,##0' } else { '-' }) MB") }
+        if ($gh.Count) { $items += , @('GC 後のヒープ使用量', "最小 $(Format-CwlNumber $gh[0].All.Min '#,##0') MB / 最大 $(Format-CwlNumber $gh[0].All.Max '#,##0') MB。前半の平均 $(if ($null -ne $gh[0].FirstHalf.Mean) { Format-CwlNumber $gh[0].FirstHalf.Mean '#,##0' } else { '-' }) MB、後半の平均 $(if ($null -ne $gh[0].SecondHalf.Mean) { Format-CwlNumber $gh[0].SecondHalf.Mean '#,##0' } else { '-' }) MB") }
         $row = Add-CwlSheetFacts $X $ws $row $items 34
     }
     Complete-CwlReportSheet $X $ws ($row - 1)
@@ -757,8 +768,8 @@ function Add-CwlCorrelationSheet {
     $row = Add-CwlSheetSection $X $ws 5 '識別子の記録状況'
     if ($a.Ids.Count) {
         $rows = New-Object 'System.Collections.Generic.List[object]'; $i = 0
-        foreach ($d in $a.Ids) { $i++; $rows.Add(@([double]$i, $d.Name, "種類数 $(Format-CwlCount $d.Distinct)", [double]$d.Records)) }
-        $t = Add-CwlTable $c $ws $row 2 @((New-CwlColumn 'No.' 'int'), (New-CwlColumn '識別子'), (New-CwlColumn '値の種類'), (New-CwlColumn 'レコード数' 'int')) (New-CwlMatrix $rows 4) -NoFilter
+        foreach ($d in $a.Ids) { $i++; $rows.Add(@([double]$i, $d.Name, [double]$d.Distinct, [double]$d.Records)) }
+        $t = Add-CwlTable $c $ws $row 2 @((New-CwlColumn 'No.' 'int'), (New-CwlColumn '識別子'), (New-CwlColumn '重複を除いた種類数' 'int'), (New-CwlColumn 'レコード数' 'int')) (New-CwlMatrix $rows 4) -NoFilter
         $row = $t.Next
     }
     else { $row = Add-CwlSheetNotice $X $ws $row 'Request ID・Trace ID などの識別子を持つログが見つかりませんでした。' }
@@ -779,7 +790,7 @@ function Add-CwlCorrelationSheet {
             $row = $t.Next
         }
     }
-    else { $row = Add-CwlSheetNotice $X $ws $row '起点となる識別子がありません (ERROR 系のログに識別子が含まれない、または ERROR 系のログがない)。' }
+    else { $row = Add-CwlSheetNotice $X $ws $row '起点となる識別子がありません (ERROR 系のログがないか、ERROR 系のログに識別子が含まれていません)。' }
     foreach ($fc in $a.Focuses) {
         $row = Add-CwlSheetSection $X $ws $row "基準時刻 $($X.Clock.Format($fc.Center)) の前後 $(Format-CwlDuration $fc.WindowSeconds)のログ" "$(Format-CwlCount $fc.Total) 件$(if ($fc.Total -gt $fc.Seqs.Count) { " (先頭の $($fc.Seqs.Count) 件を掲載)" })。時刻が近いことだけを条件に抽出しており、関連があるとは限りません。"
         if ($fc.Seqs.Count -eq 0) { $row = Add-CwlSheetNotice $X $ws $row '該当するログはありません。'; continue }
@@ -823,8 +834,8 @@ function Add-CwlAnomalySheet {
     foreach ($m in $a.AnomalyMethods) { $rows.Add(@($m.Metric, $m.Method, $m.Status, [double]$m.Candidates, $(if ($m.Samples) { [double]$m.Samples } else { $null }), $(if ($null -ne $m.Baseline) { [double]$m.Baseline } else { $null }), $(if ($null -ne $m.Limit) { [double]$m.Limit } else { $null }), $m.Unit, $X.Rows.Cell($m.Detail))) }
     $t = Add-CwlSheetTable $X $ws $row @((New-CwlColumn '対象'), (New-CwlColumn '判定方法'), (New-CwlColumn '実施状況' 'center'), (New-CwlColumn '候補の期間数' 'int'), (New-CwlColumn '標本数' 'int'), (New-CwlColumn '通常の値' 'num3'), (New-CwlColumn '基準値' 'num3'), (New-CwlColumn '単位' 'center'), (New-CwlColumn '条件・理由' 'wrap')) $rows -NoFilter -MaxLines 2 -WrapWidths @(, 72)
     $row = $t.Next
-    if ($null -ne $a.FirstHalf) {
-        $row = Add-CwlSheetSection $X $ws $row '期間の前半と後半の比較' '対象期間を時間で 2 等分して比較したものです。'
+    if ($null -ne $a.FirstHalf -and $a.RangeStart -lt $a.RangeEnd) {
+        $row = Add-CwlSheetSection $X $ws $row '期間の前半と後半の比較' '分析対象期間を時間で 2 等分しました。中間時刻のログは後半に含め、日時不明のログは比較から除きます。'
         $rows = New-Object 'System.Collections.Generic.List[object]'
         foreach ($h in $a.FirstHalf, $a.SecondHalf) { $rows.Add(@($h.Name, "$(Format-CwlCount $h.Total) 件", (Get-CwlSerial $X $h.From), (Get-CwlSerial $X $h.To), [double]$h.Error, [double]$h.Warn, $(if ($null -ne $h.PerMinute) { [double]$h.PerMinute } else { $null }), '件/分', (Get-CwlPeriodNote $X $h.ErrorRate $(if ($null -eq $X.Findings.MainMetric) { $null } elseif ($h.Name -eq '前半') { $X.Findings.MainMetric.FirstHalf } else { $X.Findings.MainMetric.SecondHalf })))) }
         $t = Add-CwlTable $c $ws $row 2 @((New-CwlColumn '期間'), (New-CwlColumn '件数'), (New-CwlColumn '開始' 'datesec'), (New-CwlColumn '終了' 'datesec'), (New-CwlColumn 'ERROR 系' 'int'), (New-CwlColumn 'WARN 系' 'int'), (New-CwlColumn '1 分あたり' 'num1'), (New-CwlColumn '単位' 'center'), (New-CwlColumn '補足' 'wrap')) (New-CwlMatrix $rows 9) -NoFilter -MaxLines 3 -WrapWidths @(, 72)
@@ -848,7 +859,7 @@ function Add-CwlAnomalySheet {
         [void](Add-CwlChart $c $ws $src -Title '試験結果の比較: ERROR 件数' -Subtitle $X.PeriodOnly -Type column -Series @(@{ Column = 4; Style = 3 }) -Left $(if ($null -ne $main) { $left + 575 } else { $left }) -Top $band.Top -Width 440 -Height 230 -CategoryTitle '試験ラベル' -ValueTitle '件数 (件)' -DataLabels -NoLegend)
         $row = $band.Next + 1
     }
-    else { $row = Add-CwlSheetNotice $X $ws $row '比較対象が 1 つのため、比較はありません。複数のファイルを読み込むか、試験ラベルを指定すると比較できます。' }
+    else { $row = Add-CwlSheetNotice $X $ws $row '比較対象が 1 つのため、ファイル・試験間の比較はありません。複数のファイルを読み込むか、試験ラベルを指定すると比較できます。' }
     Complete-CwlReportSheet $X $ws ($row - 2)
     return $ws
 }
@@ -864,7 +875,7 @@ function Add-CwlFileSheet {
     $rows = New-Object 'System.Collections.Generic.List[object]'
     foreach ($f in $files) {
         $p = $f.Probe
-        $rows.Add(@([double]($f.Id + 1), $X.Rows.Cell($f.Name), $X.Rows.Cell($f.Label), $(if ($p) { [double]$p.Size } else { $null }), $(if ($p) { $p.LastWriteUtc.ToLocalTime().ToOADate() } else { $null }), $(if ($p) { $p.Sha256 } else { '-' }), $(if ($p) { $p.EncodingLabel } else { '-' }), $(if ($f.FatalError) { '読み込み失敗: ' + $f.FatalError } else { $f.Format.Summary }), [double]$f.TotalRecords, [double]$f.ValidRecords, [double]$f.ErrorRecords, [double]$f.ErrorLevelRecords, [double]$f.WarnLevelRecords))
+        $rows.Add(@([double]($f.Id + 1), $X.Rows.Cell($f.Name), $X.Rows.Cell($f.Label), $(if ($p) { [double]$p.Size } else { $null }), $(if ($p) { $p.LastWriteUtc.ToLocalTime().ToOADate() } else { $null }), $(if ($p) { $p.Sha256 } else { '-' }), $(if ($p) { $p.EncodingLabel } else { '-' }), $(if ($f.FatalError) { $X.Rows.Cell('読み込み失敗: ' + $f.FatalError) } else { $X.Rows.Cell($f.Format.Summary) }), [double]$f.TotalRecords, [double]$f.ValidRecords, [double]$f.ErrorRecords, [double]$f.ErrorLevelRecords, [double]$f.WarnLevelRecords))
     }
     $t = Add-CwlTable $c $ws $row 2 @((New-CwlColumn 'No.' 'int'), (New-CwlColumn 'ファイル名'), (New-CwlColumn '試験ラベル'), (New-CwlColumn 'サイズ (バイト)' 'int'), (New-CwlColumn '更新日時 (実行環境の時刻)' 'datesec'), (New-CwlColumn 'SHA-256' 'wrap'), (New-CwlColumn '文字コード'), (New-CwlColumn 'CSV 形式の判定' 'wrap'), (New-CwlColumn '総レコード' 'int'), (New-CwlColumn '有効' 'int'), (New-CwlColumn '解析不能' 'int'), (New-CwlColumn 'ERROR 系' 'int'), (New-CwlColumn 'WARN 系' 'int')) (New-CwlMatrix $rows 13) -HeaderLines 2 -MaxLines 3 -WrapWidths @(38, 28)
     $row = Add-CwlSheetSection $X $ws $t.Next '読み込みの詳細'
@@ -872,7 +883,7 @@ function Add-CwlFileSheet {
     foreach ($f in $files) {
         if ($null -eq $f.Probe) { continue }
         $map = @($f.Format.Columns | Where-Object { $_.Role } | ForEach-Object { "$($_.Name) → $($_.Role)" }) -join ' / '
-        $tz = @(); if ($f.TimestampWithZone) { $tz += "TZ あり $(Format-CwlCount $f.TimestampWithZone)" }; if ($f.TimestampWithoutZone) { $tz += "TZ なし $(Format-CwlCount $f.TimestampWithoutZone)" }; if ($f.TimestampEpoch) { $tz += "Epoch $(Format-CwlCount $f.TimestampEpoch)" }; if ($f.TimestampFailures) { $tz += "解析失敗 $(Format-CwlCount $f.TimestampFailures)" }
+        $tz = @(); if ($f.TimestampWithZone) { $tz += "指定あり $(Format-CwlCount $f.TimestampWithZone)" }; if ($f.TimestampWithoutZone) { $tz += "指定なし $(Format-CwlCount $f.TimestampWithoutZone) ($([Cwl.DisplayClock]::Label($f.Spec.InputTimeZone))$(if ($f.Spec.InputTimeZoneAssumed) { ' と仮定' }))" }; if ($f.TimestampEpoch) { $tz += "Epoch $(Format-CwlCount $f.TimestampEpoch)" }; if ($f.TimestampFailures) { $tz += "解析失敗 $(Format-CwlCount $f.TimestampFailures)" }
         $rows.Add(@([double]($f.Id + 1), $X.Rows.Cell($f.Name), "$($f.Format.DelimiterLabel)区切り`n$(if ($f.Format.HasHeader) { 'ヘッダーあり' } else { 'ヘッダーなし' })", $f.Probe.NewlineLabel, $f.OrderLabel, $X.Rows.Cell("列の割り当て$(if ($f.MappingOverridden) { ' (利用者が変更)' }): $map`n判定の根拠: $($f.Format.Reasons -join '。')`n文字コードの根拠: $($f.Probe.EncodingBasis) (確度 $($f.Probe.EncodingConfidence))"), ($tz -join "`n"), $X.Rows.Cell("$(if ($f.MinTicks -ne [long]::MaxValue) { $X.Clock.Format($f.MinTicks) + "`n～ " + $X.Clock.Format($f.MaxTicks) } else { '-' })"), [double]$f.PhysicalLines, [double]$f.BlankLines, [double]$f.MultiLineRecords, [double]$f.JsonRecords, [Math]::Round($f.LoadSeconds, 2)))
     }
     if ($rows.Count) { $t = Add-CwlTable $c $ws $row 2 @((New-CwlColumn 'No.' 'int'), (New-CwlColumn 'ファイル名'), (New-CwlColumn '区切り・ヘッダー' 'wrap'), (New-CwlColumn '改行コード' 'wrap'), (New-CwlColumn '並び順' 'center'), (New-CwlColumn '列の割り当てと判定の根拠' 'wrap'), (New-CwlColumn '日時の種類 (件)' 'wrap'), (New-CwlColumn 'ログの期間' 'wrap'), (New-CwlColumn '物理行数' 'int'), (New-CwlColumn '空行' 'int'), (New-CwlColumn '複数行ログ' 'int'), (New-CwlColumn 'JSON' 'int'), (New-CwlColumn '読込 (秒)' 'num')) (New-CwlMatrix $rows 13) -MaxLines 14 -WrapWidths @(16, 13, 38, 22, 28) -HeaderLines 2 -NoFilter; $row = $t.Next }
@@ -919,7 +930,7 @@ function Add-CwlGuideSheet {
         @('検索一致件数', '日時範囲内のログのうち、検索条件に一致したレコード数。1 件のログに検索文字列が何回現れても 1 件と数えます。出現回数は「02_分析条件」に別の値として記載しています。'),
         @('除外件数', '検索に一致したログのうち、除外条件に該当して表示対象から外した件数。元のログは削除されず、「05_除外ログ」で確認できます。'),
         @('表示対象件数', '検索一致件数 − 除外件数'),
-        @('集計対象', $X.TargetNote),
+        @('集計対象', $X.TargetLabel),
         @('ERROR 系 / WARN 系', 'ERROR 系 = ERROR・CRITICAL・FATAL。WARN 系 = WARN・WARNING。レベルを判定できないログは UNKNOWN とし、どちらにも含めません。'),
         @('エラー率', 'ERROR 系の件数 ÷ 集計対象の件数。ログの件数に対する割合であり、リクエストの失敗率ではありません。'),
         @('偏り倍率', 'ERROR 系の構成比 ÷ ログ件数の構成比。1 を超えるほど、ログ量の割にエラーが多いことを示します。'),
@@ -931,7 +942,7 @@ function Add-CwlGuideSheet {
     $row++
     $row = Add-CwlSheetSection $X $ws $row '表示のための加工'
     $row = Add-CwlSheetFacts $X $ws $row @(
-        @('数式の無効化', '「=」「+」「-」「@」で始まるログや識別子は、数式として実行されないよう文字列として書き込んでいます。表示される内容は原文と同じです。'),
+        @('数式の無効化', '「=」「+」「-」「@」「''」で始まるログや識別子は、数式として実行されないよう文字列として書き込んでいます。表示される内容は原文と同じです。'),
         @('改行・タブ・制御文字', '改行は LF に統一し、タブは空白 4 文字、その他の制御文字は対応する記号 (ESC は ␛ など) で表しています。'),
         @('長いログ', "1 セルに収まらないログは途中までを表示し、全文を「$($script:LongSheet)」に分割して掲載しています。"),
         @('数値の識別子', 'Request ID・Trace ID・Event ID などは、桁落ちや先頭のゼロの欠落を防ぐため文字列として保持しています。'),
@@ -966,15 +977,16 @@ function Add-CwlAggregateSheets {
         $name = '18_集計結果_{0}' -f $no
         $w = @(26, 18, 18, 18, 18, 18, 62) + @(for ($i = 7; $i -lt $shown; $i++) { 18 })   # 7 列目は「補足」の文章が入る
         $ws = Add-CwlReportSheet $X '' "集計結果 CSV: $($X.Rows.Mask($f.Name))" $w '1 行は集計済みの 1 区間であり、ログ 1 件ではありません。元の測定値がないため、全体の平均やパーセンタイルは算出しません。' $name -Subtitle "CSV の内容 ($(Format-CwlCount $ag.Rows.Count) 行)"
-        $row = Add-CwlSheetSection $X $ws 5 '列の意味と、全体の値' '意味を保ったまま合成できる値だけを算出しています。'
+        $row = Add-CwlSheetSection $X $ws 5 '列の意味と、全体の値' '件数の合計や最大値など、区間別の値から正しく求められる指標だけを再集計しています。'
         $rows = New-Object 'System.Collections.Generic.List[object]'
         foreach ($s in $ag.Summary) { $rows.Add(@($X.Rows.Cell($s.Name), $s.KindLabel, $(if ($null -ne $s.Total) { [double]$s.Total } else { $null }), $s.TotalLabel, $(if ($null -ne $s.Min) { [double]$s.Min } else { $null }), $(if ($null -ne $s.Max) { [double]$s.Max } else { $null }), $s.Note)) }
         if ($rows.Count) { $t = Add-CwlTable $c $ws $row 2 @((New-CwlColumn '列名'), (New-CwlColumn '意味'), (New-CwlColumn '全体の値' 'num3'), (New-CwlColumn '全体の値の種類' 'center'), (New-CwlColumn '区間の最小' 'num3'), (New-CwlColumn '区間の最大' 'num3'), (New-CwlColumn '補足')) (New-CwlMatrix $rows 7) -NoFilter; $row = $t.Next }
         else { $row = Add-CwlSheetNotice $X $ws $row '数値の列がありません。' }
         $num = @($ag.Summary | Where-Object { $_.Numeric -gt 0 } | Select-Object -First 4)
-        if ($ag.TimeColumn -ge 0 -and $num.Count -and $ag.Rows.Count -ge 2) {
-            $idx = 0..($ag.Rows.Count - 1) | Where-Object { $ag.Ticks[$_] -ne [long]::MinValue } | Sort-Object { $ag.Ticks[$_] }
-            $idx = @($idx); $step = [Math]::Max([int]1, [int][Math]::Ceiling($idx.Count / 300))
+        $idx = @()
+        if ($ag.TimeColumn -ge 0 -and $num.Count) { $idx = $ag.TimeOrder() }
+        if ($idx.Length -ge 2) {
+            $step = [Math]::Max([int]1, [int][Math]::Ceiling($idx.Count / 300))
             $min = $ag.Ticks[$idx[0]]; $max = $ag.Ticks[$idx[$idx.Count - 1]]
             $fmt = [Cwl.AnalysisTables]::LabelFormat($max - $min, [Math]::Max([long]1, $ag.BinTicks))
             $take = @(for ($i = 0; $i -lt $idx.Count; $i += $step) { $idx[$i] })
@@ -986,6 +998,9 @@ function Add-CwlAggregateSheets {
             [void](Add-CwlChart $c $ws $src -Title '集計値の推移 (CSV の値をそのまま表示)' -Subtitle ($X.Clock.Format($min, 'yyyy/MM/dd HH:mm:ss') + ' ～ ' + $X.Clock.Format($max, 'yyyy/MM/dd HH:mm:ss') + $(if ($step -gt 1) { " / $step 行ごとに間引いて表示" } else { '' })) -Type line -Series $ser -Left (Get-CwlColumnLeft $ws 2) -Top $band.Top -Width ([Math]::Min([double]980, (Get-CwlColumnLeft $ws ($X.Last + 1)) - (Get-CwlColumnLeft $ws 2))) -Height 220 -CategoryTitle '時刻' -ValueTitle '値' -ValueFormat $(if (@($num | Where-Object { $_.Max -ge 10 }).Count) { '#,##0' } else { '0.0##' }))
             $row = $band.Next
         }
+        elseif ($ag.TimeColumn -ge 0 -and $num.Count) {
+            $row = Add-CwlSheetNotice $X $ws $row '日時を読み取れた行が 2 行未満のため、推移グラフを作成できません。各行の値は下表で確認できます。'
+        }
         $row = Add-CwlSheetSection $X $ws $row 'CSV の内容' $(if ($n -gt $shown) { "列が多いため、先頭の $shown 列を掲載しています (全 $n 列)。" } else { '' })
         $cols = @(); for ($i = 0; $i -lt $shown; $i++) { $cols += New-CwlColumn $X.Rows.Mask($ag.Columns[$i].Name) $(if ($i -eq $ag.TimeColumn) { 'datesec' } elseif ($ag.Columns[$i].AggKind -eq 'key') { 'text' } else { 'num3' }) }
         $provider = { param($at, $cnt)
@@ -994,7 +1009,7 @@ function Add-CwlAggregateSheets {
             , $m }.GetNewClosure()
         $rowsOut = [Math]::Min($ag.Rows.Count, 200000)
         $t = Add-CwlTable $c $ws $row 2 $cols -RowProvider $provider -RowCount $rowsOut -ChunkSize 2000
-        if ($ag.Rows.Count -gt $rowsOut) { $X.Notices.Add("$($f.Name): 集計結果の行数が多いため、先頭の $(Format-CwlCount $rowsOut) 行だけを掲載しました。") }
+        if ($ag.Rows.Count -gt $rowsOut) { $X.Notices.Add("$($X.Rows.Mask($f.Name)): 集計結果の行数が多いため、先頭の $(Format-CwlCount $rowsOut) 行だけを掲載しました。") }
         Complete-CwlReportSheet $X $ws $t.LastRow -TitleFrom $row -TitleTo $row
         Add-CwlToc $X $name "集計済み CSV の内容 ($($X.Rows.Mask($f.Name)))"
     }
@@ -1018,8 +1033,9 @@ function Get-CwlOutputPath {
     if ((Test-Path -LiteralPath $path) -and -not $Session.Config.excel.overwrite) {
         $base = [IO.Path]::GetFileNameWithoutExtension($name)
         for ($i = 2; $i -lt 10000; $i++) { $path = Join-Path $dir ('{0} ({1}).xlsx' -f $base, $i); if (-not (Test-Path -LiteralPath $path)) { break } }
+        if (Test-Path -LiteralPath $path) { throw (New-Object Cwl.CwlException 'EXCEL_PATH', "出力先に同名のファイルが多すぎるため、新しいファイル名を決められません: $dir") }
     }
-    if ($path.Length -gt 200) { throw (New-Object Cwl.CwlException 'EXCEL_PATH', "出力先のパスが長すぎます ($($path.Length) 文字)。Excel で保存できる長さを超えるため、短いフォルダーを指定してください。") }
+    if ($path.Length -gt 200 -or $dir.Length -gt 190) { throw (New-Object Cwl.CwlException 'EXCEL_PATH', "出力先のパスが長すぎます ($($path.Length) 文字)。Excel で保存できる長さを超えるため、短いフォルダーを指定してください。") }
     return $path
 }
 
@@ -1084,17 +1100,31 @@ function Save-CwlWorkbook {
         if ($null -ne $X.Masker) { [IO.File]::Delete($tmp); throw (New-Object Cwl.CwlException 'EXCEL_SAVE', "資料から利用者名と保存先の情報を取り除けなかったため、出力を中止しました: $($_.Exception.Message)") }
         $X.Notices.Add("資料に含まれる Office の利用者名と保存先のフォルダーを取り除けませんでした: $($_.Exception.Message)")
     }
+    return Move-CwlWorkbookFile $X $tmp $Path
+}
+
+function Move-CwlWorkbookFile {
+    <# 保存中に同名ファイルが作られた場合と、続きのブックにも上書き設定を適用する。 #>
+    param($X, [string]$Temporary, [string]$Path)
     try {
-        if (Test-Path -LiteralPath $Path) { [IO.File]::Delete($Path) }
-        [IO.File]::Move($tmp, $Path)
+        if ($X.Session.Config.excel.overwrite -and [IO.File]::Exists($Path)) {
+            # 先に削除すると、移動に失敗したときに旧版まで失われる。
+            [IO.File]::Replace($Temporary, $Path, [System.Management.Automation.Language.NullString]::Value)
+        }
+        else { [IO.File]::Move($Temporary, $Path) }
+        return $Path
     }
-    catch {
+    catch [IO.IOException], [UnauthorizedAccessException] {
+        if (-not [IO.File]::Exists($Path)) { throw }
         $alt = Join-Path (Split-Path -Parent $Path) ('{0}_{1}.xlsx' -f [IO.Path]::GetFileNameWithoutExtension($Path), (Get-Date -Format 'HHmmssfff'))
-        [IO.File]::Move($tmp, $alt)
-        $X.Notices.Add("「$(Split-Path -Leaf $Path)」は他のプログラムで開かれているため、「$(Split-Path -Leaf $alt)」という名前で保存しました。")
+        [IO.File]::Move($Temporary, $alt)
+        $reason = if ($X.Session.Config.excel.overwrite) { '使用中または権限不足のため上書きできません' } else { 'すでに存在します' }
+        $X.Notices.Add("「$(Split-Path -Leaf $Path)」は$reason。「$(Split-Path -Leaf $alt)」という名前で保存しました。")
         return $alt
     }
-    return $Path
+    finally {
+        if ([IO.File]::Exists($Temporary)) { [IO.File]::Delete($Temporary) }
+    }
 }
 
 function Export-CwlExcel {
@@ -1112,14 +1142,15 @@ function Export-CwlExcel {
     $x = [pscustomobject]@{
         Session = $Session; Load = $Session.Load; Filter = $Session.Filter; A = $a; Clock = $clock; Masker = $masker; Ctx = $null
         Rows = (New-Object Cwl.RowSource $Session.Load, $Session.Filter, $clock, $masker, ([int]$cfg.excel.cellLimit), $script:LongSheet)
-        Title = [string]$cfg.report.title; PeriodOnly = $periodOnly; Period = "分析対象期間: $periodOnly"; ChartNote = ''; TargetNote = ''; FileName = (Split-Path -Leaf $path); HeaderText = ''; FooterText = "$(Get-CwlToolName) $(Get-CwlVersion)"
-        Findings = (Get-CwlFindings $Session); SeriesSource = $null; TocRow = 0; Last = 0; Width = 0.0; Timings = ([ordered]@{})
+        Title = [string]$cfg.report.title; PeriodOnly = $periodOnly; Period = "分析対象期間: $periodOnly"; ChartNote = ''; TargetNote = ''; TargetLabel = ''; FileName = (Split-Path -Leaf $path); HeaderText = ''; FooterText = "$(Get-CwlToolName) $(Get-CwlVersion)"
+        Findings = (Get-CwlFindings $Session -Masker $masker); SeriesSource = $null; TocRow = 0; Last = 0; Width = 0.0; Timings = ([ordered]@{})
         Toc = (New-Object 'System.Collections.Generic.List[object]'); Omitted = (New-Object 'System.Collections.Generic.List[object]'); Notices = (New-Object 'System.Collections.Generic.List[string]')
         Continue = (New-Object 'System.Collections.Generic.List[object]'); CsvQueue = (New-Object 'System.Collections.Generic.List[object]')
     }
     $x.HeaderText = $x.Rows.Mask($x.Title)
     if ($null -ne $a.ChartSeries) { $x.ChartNote = "$periodOnly / $($a.ChartSeries.IntervalLabel)ごと" }
-    $x.TargetNote = if ($a.Options.Target -eq 'displayed') { "集計対象: 検索に一致し、除外されなかったログ $(Format-CwlCount $a.Total) 件。" } else { "集計対象: 日時範囲内のログから除外条件に該当するものを除いた $(Format-CwlCount $a.Total) 件 (検索条件による絞り込みは行わない)。" }
+    $x.TargetLabel = if ($a.Options.Target -eq 'displayed') { "検索・除外の条件を適用した後の表示対象 ($(Format-CwlCount $a.Total) 件)" } else { "重複・日時・除外の条件を適用した母集団 ($(Format-CwlCount $a.Total) 件。検索に一致しないログも含む)" }
+    $x.TargetNote = "集計対象: $($x.TargetLabel)。"
     $outputs = New-Object 'System.Collections.Generic.List[string]'; $excelPid = 0
     $progress = $Session.Progress
     $progress.Begin('Excel の起動', 0)
@@ -1128,12 +1159,14 @@ function Export-CwlExcel {
         $c = $x.Ctx; $excelPid = $c.ProcessId; $x.Timings['起動'] = [Math]::Round($started.Elapsed.TotalSeconds, 2)
         $sheets = $cfg.excel.sheets
         $hidden = New-Object 'System.Collections.Generic.List[string]'
-        $displayed = [Cwl.FilterEngine]::View($Session.Load, 'displayed')
         $all = $Session.Load.Order
-        $excluded = [Cwl.FilterEngine]::View($Session.Load, 'excluded')
-        $sameAsAll = $displayed.Length -eq $all.Length
+        $sameAsAll = $Session.Filter.Displayed -eq $all.Length
+        $displayed = $all
+        if (-not $sameAsAll -and $sheets['matched'] -ne 'omit') { $displayed = [Cwl.FilterEngine]::View($Session.Load, 'displayed') }
+        $excluded = @()
+        if ($Session.Filter.Excluded -gt 0 -and $sheets['excluded'] -ne 'omit') { $excluded = [Cwl.FilterEngine]::View($Session.Load, 'excluded') }
         $lim = [int]$cfg.excel.maxRowsPerWorkbook
-        $rowsTotal = [Math]::Min($excluded.Length, $lim) + $(if ($sheets['matched'] -ne 'omit' -and -not $sameAsAll) { [Math]::Min($displayed.Length, $lim) } else { 0 }) + $(if ($sheets['all'] -ne 'omit') { [Math]::Min($all.Length, $lim) } else { 0 })
+        $rowsTotal = [Math]::Min($excluded.Length, $lim) + $(if ($sheets['matched'] -ne 'omit' -and -not ($sameAsAll -and $sheets['all'] -ne 'omit')) { [Math]::Min($displayed.Length, $lim) } else { 0 }) + $(if ($sheets['all'] -ne 'omit') { [Math]::Min($all.Length, $lim) } else { 0 })
         $progress.Begin('Excel 資料の作成', [Math]::Max([int]1, $rowsTotal))
 
         # グラフの元データのシートを先に作り、最後に末尾へ移動して非表示にする。
@@ -1145,7 +1178,7 @@ function Export-CwlExcel {
             $progress.Detail = $script:SheetNames[$key]
             $mode = [string]$sheets[$key]
             $name = $script:SheetNames[$key]
-            if ($mode -eq 'omit') { $x.Omitted.Add([pscustomobject]@{ Name = $name; Reason = '出力対象外の設定' }); continue }
+            if ($mode -eq 'omit') { $x.Omitted.Add([pscustomobject]@{ Name = $name; Reason = '設定により出力対象外' }); continue }
             $listed = $false
             $clockSheet = [Diagnostics.Stopwatch]::StartNew()
             switch ($key) {
@@ -1153,18 +1186,18 @@ function Export-CwlExcel {
                 'summary' { [void](Add-CwlSummarySheet $x) }
                 'conditions' { [void](Add-CwlConditionSheet $x) }
                 'matched' {
-                    if ($all.Length -eq 0) { $x.Omitted.Add([pscustomobject]@{ Name = $name; Reason = 'ログのレコードがない' }); $listed = $true }
-                    elseif ($sameAsAll -and $sheets['all'] -ne 'omit') { $x.Omitted.Add([pscustomobject]@{ Name = $name; Reason = "検索・除外・日時の条件で絞り込まれていないため「$($script:SheetNames.all)」と同じ内容" }); $listed = $true }
+                    if ($all.Length -eq 0) { $x.Omitted.Add([pscustomobject]@{ Name = $name; Reason = '対象のログレコードがありません' }); $listed = $true }
+                    elseif ($sameAsAll -and $sheets['all'] -ne 'omit') { $x.Omitted.Add([pscustomobject]@{ Name = $name; Reason = "検索・除外・日時の条件で絞り込まれていないため「$($script:SheetNames.all)」と同一内容" }); $listed = $true }
                     elseif ($displayed.Length -eq 0) { $ws = Add-CwlReportSheet $x 'matched' '検索結果' @(40, 40, 40); [void](Add-CwlSheetNotice $x $ws 5 '条件に一致するログはありません。'); Complete-CwlReportSheet $x $ws 6 }
                     else { [void](Add-CwlLogCategory $x 'matched' '検索結果' $displayed '時刻順。検索に一致し、除外されなかったログです。'); $listed = $true }
                 }
                 'all' {
-                    if ($all.Length -eq 0) { $x.Omitted.Add([pscustomobject]@{ Name = $name; Reason = 'ログのレコードがない' }) }
+                    if ($all.Length -eq 0) { $x.Omitted.Add([pscustomobject]@{ Name = $name; Reason = '対象のログレコードがありません' }) }
                     else { [void](Add-CwlLogCategory $x 'all' '全ログ' $all '時刻順。「区分」は検索・除外・日時の条件を適用した結果です。') }
                     $listed = $true
                 }
                 'excluded' {
-                    if ($excluded.Length -eq 0) { $x.Omitted.Add([pscustomobject]@{ Name = $name; Reason = '除外したログがない' }) }
+                    if ($excluded.Length -eq 0) { $x.Omitted.Add([pscustomobject]@{ Name = $name; Reason = '除外されたログがありません' }) }
                     else { [void](Add-CwlLogCategory $x 'excluded' '除外ログ' $excluded '時刻順。検索に一致したログのうち、除外条件に該当したものです。') }
                     $listed = $true
                 }
@@ -1201,8 +1234,9 @@ function Export-CwlExcel {
 
         # 1 冊に収まらない一覧は、続きのブックへ出力する。
         $part = 1
+        $longCount = $x.Rows.LongTexts.Count
         foreach ($q in $x.Continue) {
-            $at = [int]$q.From; $sheetNo = [int][Math]::Ceiling($lim / [double]$cfg.excel.maxRowsPerSheet)
+            $at = [int]$q.From
             while ($at -lt $q.Seqs.Length) {
                 $progress.ThrowIfCancelled()
                 $part++
@@ -1210,8 +1244,10 @@ function Export-CwlExcel {
                 $progress.Begin("続きのファイルを作成 ($part)", $n)
                 $c.Workbook = $c.App.Workbooks.Add(-4167); $c.App.Calculation = -4135; $c.Sheets.Clear(); $c.TableNo = 0
                 Initialize-CwlWorkbook $c
+                $x.Rows.BeginWorkbook()
                 [void](Add-CwlLogSheets $x $q.Key $q.Title $q.Seqs $at $n '続きのファイルです。')
-                $c.Workbook.Worksheets.Item(1).Activate()
+                if ($x.Rows.LongTexts.Count) { Add-CwlLongTextSheet $x; $longCount += $x.Rows.LongTexts.Count }
+                if ($c.Sheets.Count -gt 0) { $c.Workbook.Worksheets.Item($c.Sheets[0]).Activate() }
                 $p2 = Join-Path (Split-Path -Parent $path) ('{0}_続き{1:00}_{2}.xlsx' -f [IO.Path]::GetFileNameWithoutExtension($path), $part, $script:SheetNames[$q.Key])
                 $outputs.Add((Save-CwlWorkbook $x $p2))
                 $at += $n
@@ -1227,7 +1263,7 @@ function Export-CwlExcel {
         # COM オブジェクトを参照する変数が残っていると Excel が終了しないため、すべて手放してから終了する。
         if ($null -ne $ctx) { $chartWs = $null; $cover = $null; $ws = $null; $c = $null; Stop-CwlExcel $ctx; foreach ($w in $ctx.Warnings) { if (-not $x.Notices.Contains($w)) { $x.Notices.Add($w) } } }
     }
-    return [pscustomobject]@{ Files = $outputs.ToArray(); Notices = $x.Notices.ToArray(); Seconds = $started.Elapsed.TotalSeconds; MaskRules = $(if ($null -ne $masker) { @($masker.Rules | ForEach-Object { "$($_.Name): $($_.Hits) 箇所" }) } else { @() }); ExcelProcessId = $excelPid; GuardedCells = $x.Rows.GuardedCells; LongTexts = $x.Rows.LongTexts.Count; Timings = $x.Timings }
+    return [pscustomobject]@{ Files = $outputs.ToArray(); Notices = $x.Notices.ToArray(); Seconds = $started.Elapsed.TotalSeconds; MaskRules = $(if ($null -ne $masker) { @($masker.Rules | ForEach-Object { "$($_.Name): $($_.Hits) 箇所" }) } else { @() }); ExcelProcessId = $excelPid; GuardedCells = $x.Rows.GuardedCells; LongTexts = $longCount; Timings = $x.Timings }
 }
 
 function Export-CwlCsv {

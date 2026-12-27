@@ -90,7 +90,7 @@ fields @timestamp, @message, @logStream, @log
 | `-SearchPattern` | 検索する文字列 |
 | `-Regex` | `-SearchPattern` を正規表現として扱う |
 | `-CaseSensitive` | 大文字・小文字を区別する |
-| `-SearchField` | `-SearchPattern` の対象列。省略時は全列 |
+| `-SearchField` | `-SearchPattern` の対象列。省略時は全列。指定した列がどの入力ファイルにも存在せず、派生項目でもない場合はエラー |
 | `-ExcludePattern` | 除外する文字列 |
 | `-ExcludeRegex` | `-ExcludePattern` を正規表現として扱う |
 | `-ExcludeLevel` | 除外するログレベル。例: `DEBUG,TRACE` |
@@ -107,6 +107,7 @@ fields @timestamp, @message, @logStream, @log
 | `-Title` / `-FileName` | 資料の名称 / Excel のファイル名 |
 | `-Mask` | マスキングを適用する |
 | `-NoExcel` | Excel を作成しない |
+| `-CheckExcel` | Excel の起動と空のブックの作成・終了を診断する。CSV の読み込みやファイルの保存は行わない。[診断結果の見方](docs/Troubleshooting.md#excel-の起動診断) |
 | `-Csv` | 検索結果を CSV でも出力する |
 | `-Overwrite` | 同じ名前の Excel を上書きする |
 | `-Quiet` | 標準出力に何も表示しない |
@@ -122,7 +123,7 @@ fields @timestamp, @message, @logStream, @log
 | 1 | 想定外のエラー。実行ポリシーで起動できない場合も 1 |
 | 2 | 入力ファイル・引数・条件・設定の誤り |
 | 3 | 部分成功。読めないファイル、解析できないレコード、制限時間を超えた正規表現の照合がある。出力は作成される |
-| 4 | 分析は完了したが、Excel を作成できない。CSV と実行記録は作成される |
+| 4 | Excel を作成できない。通常の分析では実行記録と、出力を指定した CSV は保存される。`-CheckExcel` では起動診断の失敗を表す |
 | 5 | キャンセル |
 | 6 | 実行環境が要件を満たさない |
 

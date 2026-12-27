@@ -65,6 +65,8 @@ namespace Cwl
         /// <summary>時刻だけの条件 (表示タイムゾーンの 1 日の中の Ticks)。開始 &gt; 終了 なら日をまたぐ時間帯とみなす。</summary>
         public long? TimeOfDayStart;
         public long? TimeOfDayEnd;
+        // 日付だけの終了指定は当日の末尾を含める。毎日の時刻条件には元の指定を使う。
+        public bool? TimeOfDayEndInclusive;
         public TimeZoneInfo DisplayZone = TimeZoneInfo.Utc;
         /// <summary>日時条件があるとき、日時を解析できなかったレコードも対象に含めるか。</summary>
         public bool IncludeUnknownTime;
@@ -152,6 +154,9 @@ namespace Cwl
         private sealed class Local : IDisposable
         {
             public LogStore.Reader Reader;
+            public LogRecord Record;
+            public bool NeedIds;
+            public bool NeedLine;
             public TermMatcher[] Terms;
             public TermMatcher[] Rules;      // 文字列系の除外規則
             public TermMatcher[][] ExprTerms; // 条件式の除外規則
@@ -202,17 +207,25 @@ namespace Cwl
             foreach (InputFile f in store.Files) foreach (string c in f.ColumnNames) columnSet.Add(c);
             CheckRules(rules, columnSet, store.Rules);
             SearchExpression[] ruleExpr = new SearchExpression[rules.Count];
+            SearchTerm[] ruleTerms = new SearchTerm[rules.Count];
             byte[] ruleLevels = new byte[rules.Count];
-            bool needPayload = search != null;
+            bool needMatcher = search != null;
             for (int i = 0; i < rules.Count; i++)
             {
                 ExcludeRule x = rules[i];
                 if (x.Type == "level") { LogLevel lv; Levels.TryParse(x.Value, out lv); ruleLevels[i] = (byte)lv; }
-                else if (x.Type == "expression") { ruleExpr[i] = SearchExpression.Parse(x.Value, x.CaseSensitive, columnSet, store.Rules); needPayload = true; }
-                else if (x.Type != "stream") needPayload = true;
+                else if (x.Type == "expression")
+                {
+                    ruleExpr[i] = SearchExpression.Parse(x.Value, x.CaseSensitive, columnSet, store.Rules);
+                    needMatcher = true;
+                }
+                else if (x.Type != "stream")
+                {
+                    ruleTerms[i] = x.Term();
+                    needMatcher = true;
+                }
             }
 
-            // 時刻だけの条件では、出所 (ストリーム) と時刻の判定を索引だけで行い、本文の読み込みを省く。
             progress.Begin("検索・除外条件の適用", store.Count);
             List<Local> locals = new List<Local>();
             TimeoutGuard guard = new TimeoutGuard(spec);
@@ -221,12 +234,19 @@ namespace Cwl
                 OrderedParallel.Run<int, Local, Part>(Ranges(store.Count, progress), spec.Degree,
                     delegate
                     {
+                        // .NET Framework の Regex は内部ランナーのキャッシュ (1 スロット) を持つため、スレッドごとに独立したインスタンスを生成して競合を避ける。
                         Local l = new Local();
                         l.Clock = new DisplayClock(spec.DisplayZone);
-                        if (needPayload) l.Reader = store.OpenReader();
+                        bool needPayload = false;
                         l.Terms = new TermMatcher[search == null ? 0 : search.Terms.Count];
-                        for (int i = 0; i < l.Terms.Length; i++) l.Terms[i] = new TermMatcher(search.Terms[i], store, spec.RegexTimeoutMs);
-                        l.Hits = new bool[Math.Max(1, l.Terms.Length)];
+                        for (int i = 0; i < l.Terms.Length; i++)
+                        {
+                            l.Terms[i] = new TermMatcher(search.Terms[i], store, spec.RegexTimeoutMs);
+                            needPayload |= l.Terms[i].RequiresPayload;
+                            l.NeedIds |= l.Terms[i].RequiresIds;
+                            l.NeedLine |= l.Terms[i].RequiresLine;
+                        }
+                        int maxTerms = l.Terms.Length;
                         l.Rules = new TermMatcher[rules.Count];
                         l.ExprTerms = new TermMatcher[rules.Count][];
                         for (int i = 0; i < rules.Count; i++)
@@ -234,14 +254,31 @@ namespace Cwl
                             if (ruleExpr[i] != null)
                             {
                                 l.ExprTerms[i] = new TermMatcher[ruleExpr[i].Terms.Count];
-                                for (int k = 0; k < l.ExprTerms[i].Length; k++) l.ExprTerms[i][k] = new TermMatcher(ruleExpr[i].Terms[k], store, spec.RegexTimeoutMs);
+                                maxTerms = Math.Max(maxTerms, l.ExprTerms[i].Length);
+                                for (int k = 0; k < l.ExprTerms[i].Length; k++)
+                                {
+                                    l.ExprTerms[i][k] = new TermMatcher(ruleExpr[i].Terms[k], store, spec.RegexTimeoutMs);
+                                    needPayload |= l.ExprTerms[i][k].RequiresPayload;
+                                    l.NeedIds |= l.ExprTerms[i][k].RequiresIds;
+                                    l.NeedLine |= l.ExprTerms[i][k].RequiresLine;
+                                }
                             }
-                            else if (rules[i].Type != "level" && rules[i].Type != "stream") l.Rules[i] = new TermMatcher(rules[i].Term(), store, spec.RegexTimeoutMs);
+                            else if (ruleTerms[i] != null)
+                            {
+                                l.Rules[i] = new TermMatcher(ruleTerms[i], store, spec.RegexTimeoutMs);
+                                needPayload |= l.Rules[i].RequiresPayload;
+                                l.NeedIds |= l.Rules[i].RequiresIds;
+                                l.NeedLine |= l.Rules[i].RequiresLine;
+                            }
                         }
+                        // 検索式と各除外式は順に評価し、式ごとに必要な範囲をすべて上書きする。
+                        l.Hits = new bool[maxTerms];
+                        if (needPayload) { l.Reader = store.OpenReader(); l.Record = new LogRecord(); }
+                        else if (needMatcher) l.Record = new LogRecord();
                         lock (locals) locals.Add(l);
                         return l;
                     },
-                    delegate(Local l, int from) { return Work(store, spec, search, rules, ruleExpr, ruleLevels, l, from, needPayload, guard, progress); },
+                    delegate(Local l, int from) { return Work(store, spec, search, rules, ruleExpr, ruleLevels, l, from, guard, progress); },
                     delegate(Part p)
                     {
                         for (int i = 0; i < p.Disposition.Length; i++)
@@ -282,7 +319,7 @@ namespace Cwl
             for (int i = 0; i < count; i += Batch) { progress.ThrowIfCancelled(); yield return i; }
         }
 
-        private static Part Work(LogStore store, FilterSpec spec, SearchExpression search, List<ExcludeRule> rules, SearchExpression[] ruleExpr, byte[] ruleLevels, Local l, int from, bool needPayload, TimeoutGuard guard, ProgressState progress)
+        private static Part Work(LogStore store, FilterSpec spec, SearchExpression search, List<ExcludeRule> rules, SearchExpression[] ruleExpr, byte[] ruleLevels, Local l, int from, TimeoutGuard guard, ProgressState progress)
         {
             int n = Math.Min(Batch, store.Count - from);
             Part p = new Part();
@@ -307,7 +344,9 @@ namespace Cwl
                     if (ix.UtcTicks == TimestampParser.Unknown) { if (!spec.IncludeUnknownTime) { p.Disposition[i] = (byte)Disposition.NoTimestamp; continue; } }
                     else if (!InRange(ix.UtcTicks, spec, l.Clock)) { p.Disposition[i] = (byte)Disposition.OutOfRange; continue; }
                 }
-                LogRecord rec = needPayload ? l.Reader.Read(from + i) : null;
+                LogRecord rec = l.Record;
+                if (l.Reader != null) l.Reader.ReadInto(from + i, rec, l.NeedIds, l.NeedLine);
+                else if (rec != null) rec.SetIndex(store, from + i, ix);
                 bool matched = true, timedOut = false;
                 if (search != null)
                 {
@@ -329,11 +368,11 @@ namespace Cwl
                     else if (ruleExpr[k] != null)
                     {
                         TermMatcher[] tm = l.ExprTerms[k];
-                        bool[] h = new bool[tm.Length];
-                        for (int t = 0; t < tm.Length; t++) { h[t] = tm[t].Count(rec) > 0; if (tm[t].TimedOut) { timedOut = true; guard.Hit(); } }
+                        bool[] h = l.Hits;
+                        for (int t = 0; t < tm.Length; t++) { h[t] = tm[t].Matches(rec); if (tm[t].TimedOut) { timedOut = true; guard.Hit(); } }
                         hit = ruleExpr[k].Root.Eval(h);
                     }
-                    else { hit = l.Rules[k].Count(rec) > 0; if (l.Rules[k].TimedOut) { timedOut = true; guard.Hit(); } }
+                    else { hit = l.Rules[k].Matches(rec); if (l.Rules[k].TimedOut) { timedOut = true; guard.Hit(); } }
                     if (!hit) continue;
                     p.RuleHits[k]++;
                     if (applied < 0) applied = k;
@@ -365,7 +404,7 @@ namespace Cwl
             if (s.EndUtc.HasValue && (s.EndInclusive ? utc > s.EndUtc.Value : utc >= s.EndUtc.Value)) return false;
             if (!s.TimeOfDayStart.HasValue && !s.TimeOfDayEnd.HasValue) return true;
             long tod = clock.ToLocalTicks(utc) % TimeSpan.TicksPerDay;
-            return FilterSpec.InTimeOfDay(tod, s.TimeOfDayStart, s.TimeOfDayEnd, s.EndInclusive);
+            return FilterSpec.InTimeOfDay(tod, s.TimeOfDayStart, s.TimeOfDayEnd, s.TimeOfDayEndInclusive ?? s.EndInclusive);
         }
 
         /// <summary>集計の母集団に含まれるか (重複除外・日時範囲外・除外該当を除いたもの)。検索の一致・不一致は問わない。</summary>
@@ -377,10 +416,16 @@ namespace Cwl
         /// <summary>一覧表示用に、時刻順の通し番号を取り出す。kind: displayed / excluded / unmatched / outofrange / notime / duplicate / dupcandidate / population / errors / all</summary>
         public static int[] View(LoadResult load, string kind)
         {
+            return View(load, kind, int.MaxValue);
+        }
+
+        /// <summary>マスキング前の確認など、先頭の一定件数だけが必要な場合に使う。</summary>
+        public static int[] View(LoadResult load, string kind, int limit)
+        {
             LogStore store = load.Store;
             int[] order = load.Order;
             List<int> v = new List<int>();
-            for (int i = 0; i < order.Length; i++)
+            for (int i = 0; i < order.Length && v.Count < limit; i++)
             {
                 RecIndex ix = store.Index[order[i]];
                 bool take;

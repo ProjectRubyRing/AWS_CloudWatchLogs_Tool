@@ -78,7 +78,7 @@ namespace Cwl
         public long RequestedTicks;
         public readonly List<Bucket> Buckets = new List<Bucket>();
         public Bucket Peak, PeakError;
-        public long EmptyBuckets;
+        public long EmptyBuckets, TotalErrors;
         public double MeanPerBucket;
         public string IntervalLabel { get { return TimeSeriesAnalyzer.IntervalName(IntervalTicks); } }
     }

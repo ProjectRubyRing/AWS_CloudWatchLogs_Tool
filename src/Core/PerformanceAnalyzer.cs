@@ -54,7 +54,7 @@ namespace Cwl
 
             // 値の大きい順の上位
             List<KeyValuePair<int, double>> top = new List<KeyValuePair<int, double>>();
-            for (int i = 0; i < v.Length; i++)
+            for (int i = 0; o.SlowRecords > 0 && i < v.Length; i++)
             {
                 if (top.Count >= o.SlowRecords && v[i] <= top[top.Count - 1].Value) continue;
                 int at = top.Count;
@@ -68,20 +68,30 @@ namespace Cwl
             Dictionary<string, List<double>> byLabel = new Dictionary<string, List<double>>(StringComparer.Ordinal);
             List<double> h1 = new List<double>(), h2 = new List<double>();
             long mid = r.FirstHalf == null ? 0 : r.FirstHalf.To;
-            int nb = r.Series == null ? 0 : r.Series.Buckets.Count;
+            List<Bucket> buckets = r.Series == null ? null : r.Series.Buckets;
+            int nb = buckets == null ? 0 : buckets.Count;
             int[] bucketOf = new int[v.Length];
             int[] counts = new int[nb + 1];
+            int lastBucket = -1;
             for (int i = 0; i < v.Length; i++)
             {
                 RecIndex ix = store.Index[seq[i]];
-                string label = store.Files[ix.FileId].Label;
-                List<double> l;
-                if (!byLabel.TryGetValue(label, out l)) { l = new List<double>(); byLabel[label] = l; }
-                l.Add(v[i]);
+                if (r.Labels.Count > 1)
+                {
+                    string label = store.Files[ix.FileId].Label;
+                    List<double> l;
+                    if (!byLabel.TryGetValue(label, out l)) { l = new List<double>(); byLabel[label] = l; }
+                    l.Add(v[i]);
+                }
                 bucketOf[i] = -1;
                 if (ix.UtcTicks == TimestampParser.Unknown || nb == 0) continue;
                 if (ix.UtcTicks < mid) h1.Add(v[i]); else h2.Add(v[i]);
-                int b = TimeSeriesAnalyzer.Locate(r.Series.Buckets, ix.UtcTicks);
+                int b;
+                if (lastBucket >= 0 && ix.UtcTicks >= buckets[lastBucket].Start && ix.UtcTicks < buckets[lastBucket].End) b = lastBucket;
+                else if (lastBucket >= 0 && lastBucket + 1 < nb && ix.UtcTicks >= buckets[lastBucket + 1].Start && ix.UtcTicks < buckets[lastBucket + 1].End) b = lastBucket + 1;
+                else if (lastBucket > 0 && ix.UtcTicks >= buckets[lastBucket - 1].Start && ix.UtcTicks < buckets[lastBucket - 1].End) b = lastBucket - 1;
+                else b = TimeSeriesAnalyzer.Locate(buckets, ix.UtcTicks);
+                lastBucket = b;
                 bucketOf[i] = b;
                 if (b >= 0) counts[b]++;
             }
@@ -106,6 +116,8 @@ namespace Cwl
                 s.Buckets.Add(mb);
             }
             s.All = Distribution.From(v, o.Percentile, threshold); // v はここで並べ替えられる
+            // 試験ラベルが 1 つだけなら全体と同じ分布。全件を複製して再度ソートする必要はない。
+            if (r.Labels.Count == 1) s.ByLabel[r.Labels[0].Name] = s.All;
             s.Histogram = Stats.Histogram(v);
             return s;
         }

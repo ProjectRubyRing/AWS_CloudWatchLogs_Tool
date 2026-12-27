@@ -9,6 +9,8 @@ Describe 'CSV 形式の自動判定' {
     It 'C: ログイベント情報を含む形式' { $f = Get-Format "timestamp,message,logStreamName,ingestionTime,eventId${n}1798246800123,""ERROR Connection failed"",""ecs/front/task001"",1798246801123,""event001"""; Assert-Equal 'C' $f.Pattern; Assert-Equal 3 $f.RoleIndex('ingestionTime'); Assert-Equal 4 $f.RoleIndex('eventId'); Assert-Match 'Epoch' $f.TimestampKind }
     It 'C: コンソールのログイベント画面 (timestamp,message)' { Assert-Equal 'C' (Get-Format "timestamp,message${n}1703491714308,""a, b""${n}1703491714309,c").Pattern }
     It 'D: JSON 構造化ログ' { $f = Get-Format "@timestamp,@message${n}2026-12-26 01:00:00.123,""{""""level"""":""""ERROR"""",""""message"""":""""x"""",""""duration"""":10047}"""; Assert-Equal 'D' $f.Pattern; Assert-Equal 'A' $f.BasePattern; Assert-True $f.IsJson }
+    It 'JSON の後ろに通常の文章が続く行は全体 JSON と誤認しない' { $f = Get-Format "@timestamp,@message${n}2026-12-26 01:00:00.123,""{""""a"""":1} trailing text"""; Assert-True (-not $f.IsJson) }
+    It 'p2026 のような列名をパーセンタイル列と誤認しない' { $f = Get-Format "bin(5m),p2026,p95_ms${n}2026-12-26 01:00:00,10,90"; Assert-Equal @('timebin', 'unknown', 'pct') @($f.Columns | ForEach-Object { $_.AggKind }) }
     It 'E: カスタムクエリ結果 (任意の列名)' { $f = Get-Format "@timestamp,level,requestId,traceId,duration,errorMessage${n}2026-12-26 01:00:00.123,ERROR,REQ001,TRACE001,10047,""Read timed out"""; Assert-Equal 'E' $f.Pattern; Assert-Equal 5 $f.RoleIndex('message'); Assert-Equal 1 $f.RoleIndex('level'); Assert-Equal 2 $f.RoleIndex('requestId') }
     It 'E: @maxMemoryUsed などの生成フィールドを集計結果と誤認しない' { $f = Get-Format "@timestamp,@message,@logStream,@log,@maxMemoryUsed,@duration${n}2026-12-26 01:00:00.123,m,s,1:/g,100,20"; Assert-Equal 'E' $f.Pattern; Assert-True (-not $f.IsAggregated) }
     It 'F: bin() を含む集計結果' { $f = Get-Format "bin(5m),errorCount,avgDuration,maxDuration${n}2026-12-26 01:00:00,15,150.5,10047${n}2026-12-26 01:05:00,21,210.8,12000"; Assert-Equal 'F' $f.Pattern; Assert-Equal @('timebin', 'count', 'avg', 'max') @($f.Columns | ForEach-Object { $_.AggKind }) }
@@ -33,6 +35,13 @@ Describe '列の割り当ての変更' {
 }
 
 Describe '集計結果の再集計の制限' {
+    It 'グラフは日時不明の行を除外し、同時刻の値は入力順を保つ' {
+        $ag = New-Object Cwl.AggregateTable
+        $ag.Ticks.Add([long]::MinValue); $ag.Ticks.Add([long]::MinValue)
+        Assert-Equal 0 $ag.TimeOrder().Length
+        foreach ($t in 20, 10, 10) { $ag.Ticks.Add($t) }
+        Assert-Equal @(3, 4, 2) $ag.TimeOrder()
+    }
     It '合計できる値だけを合計し、平均・パーセンタイルは算出不可とする' {
         $p = Write-TestFile (Join-Path $dir 'agg.csv') "bin(5m),errorCount,avgDuration,maxDuration,p95${n}2026-12-26 01:00:00,15,150.5,10047,900${n}2026-12-26 01:05:00,21,210.8,12000,950"
         $s = Invoke-TestAnalysis $p

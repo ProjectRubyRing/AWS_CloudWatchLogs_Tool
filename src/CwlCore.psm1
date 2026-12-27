@@ -21,6 +21,30 @@ function Test-CwlPlatform {
     return , $problems.ToArray()
 }
 
+function Get-CwlCoreHash {
+    param([IO.FileInfo[]]$Files)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $ms = New-Object IO.MemoryStream
+        try {
+            $enc = [Text.Encoding]::UTF8
+            $header = $enc.GetBytes("v1|$($PSVersionTable.PSEdition)|$([Environment]::Version)|")
+            $ms.Write($header, 0, $header.Length)
+            foreach ($f in $Files) {
+                $name = $enc.GetBytes($f.Name + ':')
+                $ms.Write($name, 0, $name.Length)
+                $bytes = [IO.File]::ReadAllBytes($f.FullName)
+                $ms.Write($bytes, 0, $bytes.Length)
+                $ms.WriteByte(0)
+            }
+            $ms.Position = 0
+            return ([BitConverter]::ToString($sha.ComputeHash($ms)).Replace('-', '').ToLowerInvariant()).Substring(0, 24)
+        }
+        finally { $ms.Dispose() }
+    }
+    finally { $sha.Dispose() }
+}
+
 function Import-CwlCore {
     <# 分析エンジンを現在のプロセスに読み込む。読み込み済みなら何もしない。 #>
     if ('Cwl.Loader' -as [type]) { return }
@@ -38,6 +62,33 @@ function Import-CwlCore {
     else {
         $params.Path = @($files | ForEach-Object { $_.FullName })
         $params.ReferencedAssemblies = @('System', 'System.Core', 'System.Drawing', 'System.Windows.Forms')
+        # ソースの SHA-256 をキーにして一時フォルダーへコンパイル結果をキャッシュし、2 回目以降の起動を高速化する。
+        # キャッシュが使えない環境 (書き込み制限・実行制御など) では、通常のインメモリコンパイルへ自動的にフォールバックする。
+        $cacheDir = Join-Path ([IO.Path]::GetTempPath()) 'CwlAnalysisTool\cache'
+        $tmpDll = $null
+        try {
+            $hash = Get-CwlCoreHash $files
+            $cacheDll = Join-Path $cacheDir "CwlCore_$hash.dll"
+            if (-not [IO.File]::Exists($cacheDll)) {
+                [void][IO.Directory]::CreateDirectory($cacheDir)
+                $tmpDll = Join-Path $cacheDir ("CwlCore_{0}_{1}.tmp.dll" -f $hash, [Guid]::NewGuid().ToString('N').Substring(0, 8))
+                Add-Type @params -OutputAssembly $tmpDll
+                try { [IO.File]::Move($tmpDll, $cacheDll); $tmpDll = $null }
+                catch [IO.IOException] {
+                    if (-not [IO.File]::Exists($cacheDll)) { throw }
+                }
+            }
+            Add-Type -Path $cacheDll -ErrorAction Stop
+            if ('Cwl.Loader' -as [type]) { return }
+        }
+        catch {
+            Write-Verbose "分析エンジンのキャッシュ読み込みをスキップしました: $($_.Exception.Message)"
+        }
+        finally {
+            if ($null -ne $tmpDll -and [IO.File]::Exists($tmpDll)) {
+                try { [IO.File]::Delete($tmpDll) } catch { Write-Verbose $_.Exception.Message }
+            }
+        }
     }
     try { Add-Type @params }
     catch {

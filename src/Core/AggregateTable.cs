@@ -58,6 +58,19 @@ namespace Cwl
             }
         }
 
+        /// <summary>推移グラフの対象。日時不明の行を除き、同じ時刻では元の行順を保つ。</summary>
+        public int[] TimeOrder()
+        {
+            List<int> order = new List<int>(Ticks.Count);
+            for (int i = 0; i < Ticks.Count; i++) if (Ticks[i] != TimestampParser.Unknown) order.Add(i);
+            order.Sort(delegate(int x, int y)
+            {
+                int result = Ticks[x].CompareTo(Ticks[y]);
+                return result == 0 ? x.CompareTo(y) : result;
+            });
+            return order.ToArray();
+        }
+
         public void Finish()
         {
             for (int c = 0; c < Columns.Length; c++)
