@@ -66,7 +66,16 @@ $root = $PSScriptRoot
 
 function Show-CwlStartError {
     param([string]$Message)
-    if ($Mode -eq 'GUI') {
+    if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+        # 制限付きの言語モードでは、メッセージ ボックスも [Console] も使えない。画面の起動では Start.bat のコンソールに、CLI では標準エラーに書く。
+        if ($Mode -eq 'GUI') { Write-Host $Message }
+        else {
+            # エラーの表示に、この関数を呼び出した箇所のコードが並ばないようにする。
+            $MyInvocation = $script:MyInvocation
+            Write-Error $Message -Category PermissionDenied -ErrorAction Continue
+        }
+    }
+    elseif ($Mode -eq 'GUI') {
         try {
             Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
             [void][Windows.Forms.MessageBox]::Show($Message, 'AWS CloudWatch Logs Analysis Tool', 'OK', 'Error')
@@ -78,7 +87,7 @@ function Show-CwlStartError {
 
 try {
     Import-Module (Join-Path $root 'src\CwlAnalysis.psm1') -DisableNameChecking
-    $problems = Test-CwlPlatform
+    $problems = Test-CwlPlatform -CallerLanguageMode $ExecutionContext.SessionState.LanguageMode
     if ($problems.Count -gt 0) { Show-CwlStartError ($problems -join "`r`n"); exit 6 }
 }
 catch {
