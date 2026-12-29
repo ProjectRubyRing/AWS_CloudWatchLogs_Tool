@@ -11,44 +11,86 @@ $script:CoreDir = Join-Path $PSScriptRoot 'Core'
 $script:CoreSources = @('CwlCore.cs', 'CwlCoreGui.cs')
 
 function Test-CwlPlatform {
-    <# 実行に必要な環境を確認し、問題があれば説明の一覧を返す。 #>
-    $problems = New-Object 'System.Collections.Generic.List[string]'
+    <#
+      実行に必要な環境を確認し、問題があれば説明の一覧を返す。
+      制限付きの言語モードでも最後まで動くように、New-Object とメソッドの呼び出しを使わない。
+      CallerLanguageMode は呼び出し元の言語モード。ファイルごとに許可が異なると、このモジュールとは違うことがある。
+    #>
+    param([string]$CallerLanguageMode = 'FullLanguage')
+    $problems = @()
     if ($PSVersionTable.PSVersion.Major -lt 5) {
-        $problems.Add("Windows PowerShell 5.1 が必要です (現在のバージョン: $($PSVersionTable.PSVersion))。")
+        $problems += "Windows PowerShell 5.1 が必要です (現在のバージョン: $($PSVersionTable.PSVersion))。"
     }
-    if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
-        $problems.Add("PowerShell が制限付きの言語モード ($($ExecutionContext.SessionState.LanguageMode)) で動作しています。組織のセキュリティポリシー (AppLocker / App Control for Business) による制限のため、本ツールは実行できません。管理者に、このフォルダーのスクリプトの実行可否を確認してください。")
+    $languageMode = [string]$ExecutionContext.SessionState.LanguageMode
+    if ($languageMode -eq 'FullLanguage') { $languageMode = $CallerLanguageMode }
+    if ($languageMode -ne 'FullLanguage') {
+        $problems += "PowerShell が制限付きの言語モード ($languageMode) で動作しています。組織のセキュリティポリシー (AppLocker / App Control for Business) による制限のため、本ツールは実行できません。管理者に、このフォルダーのスクリプトの実行可否を確認してください。"
     }
     if ($PSVersionTable.PSEdition -ne 'Core') {
         $release = 0
         try { $release = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction Stop).Release } catch { $release = 0 }
-        if ($release -lt 461808) { $problems.Add('.NET Framework 4.7.2 以降が必要です。Windows 11 には 4.8 以降が標準で含まれています。') }
+        if ($release -lt 461808) { $problems += '.NET Framework 4.7.2 以降が必要です。Windows 11 には 4.8 以降が標準で含まれています。' }
     }
-    return , $problems.ToArray()
+    return , $problems
+}
+
+function Get-CwlCacheDirectory {
+    <# 分析エンジンのコンパイル結果を置くフォルダー。設定 performance.tempDirectory の影響を受けない (設定を読み込む前に使うため)。 #>
+    return Join-Path ([IO.Path]::GetTempPath()) 'CwlAnalysisTool\cache'
+}
+
+function Get-CwlStreamKey {
+    <# キャッシュのファイル名に使う、内容の SHA-256 の先頭 24 桁。 #>
+    param([IO.Stream]$Stream)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Stream)).Replace('-', '').ToLowerInvariant()).Substring(0, 24) }
+    finally { $sha.Dispose() }
 }
 
 function Get-CwlCoreHash {
     param([IO.FileInfo[]]$Files)
-    $sha = [Security.Cryptography.SHA256]::Create()
+    $ms = New-Object IO.MemoryStream
     try {
-        $ms = New-Object IO.MemoryStream
-        try {
-            $enc = [Text.Encoding]::UTF8
-            $header = $enc.GetBytes("v1|$($PSVersionTable.PSEdition)|$([Environment]::Version)|")
-            $ms.Write($header, 0, $header.Length)
-            foreach ($f in $Files) {
-                $name = $enc.GetBytes($f.Name + ':')
-                $ms.Write($name, 0, $name.Length)
-                $bytes = [IO.File]::ReadAllBytes($f.FullName)
-                $ms.Write($bytes, 0, $bytes.Length)
-                $ms.WriteByte(0)
-            }
-            $ms.Position = 0
-            return ([BitConverter]::ToString($sha.ComputeHash($ms)).Replace('-', '').ToLowerInvariant()).Substring(0, 24)
+        $enc = [Text.Encoding]::UTF8
+        $header = $enc.GetBytes("v1|$($PSVersionTable.PSEdition)|$([Environment]::Version)|")
+        $ms.Write($header, 0, $header.Length)
+        foreach ($f in $Files) {
+            $name = $enc.GetBytes($f.Name + ':')
+            $ms.Write($name, 0, $name.Length)
+            $bytes = [IO.File]::ReadAllBytes($f.FullName)
+            $ms.Write($bytes, 0, $bytes.Length)
+            $ms.WriteByte(0)
         }
-        finally { $ms.Dispose() }
+        $ms.Position = 0
+        return Get-CwlStreamKey $ms
     }
-    finally { $sha.Dispose() }
+    finally { $ms.Dispose() }
+}
+
+function Get-CwlCacheKey {
+    param([string]$Path)
+    $fs = New-Object IO.FileStream $Path, 'Open', 'Read', 'Read, Delete'
+    try { return Get-CwlStreamKey $fs }
+    finally { $fs.Dispose() }
+}
+
+function Find-CwlCoreCache {
+    <#
+      壊れていないキャッシュのパスを返す。なければ何も返さない。
+      ファイル名の末尾にある内容のハッシュと、実際の内容を比べる。読み込んで確かめる方法では、処理の一部だけが壊れたものを見つけられない。
+      壊れたものは消す。消せなくても、作り直したものは別の名前になるため支障はない。
+    #>
+    param([string]$Directory, [string]$SourceKey)
+    if (-not [IO.Directory]::Exists($Directory)) { return }
+    foreach ($path in [IO.Directory]::GetFiles($Directory, "CwlCore_${SourceKey}_*.dll")) {
+        # 別のプロセスがコンパイルしている途中のファイル (.tmp.dll) には触れない。
+        $m = [regex]::Match([IO.Path]::GetFileName($path), '^CwlCore_[0-9a-f]{24}_([0-9a-f]{24})\.dll$')
+        if (-not $m.Success) { continue }
+        # 一時的に読み取れないだけのものは、壊れたとはみなさない。
+        try { $broken = (Get-CwlCacheKey $path) -ne $m.Groups[1].Value } catch { $broken = $false }
+        if (-not $broken) { return $path }
+        try { [IO.File]::Delete($path) } catch { Write-Verbose "壊れたキャッシュを削除できません: $($_.Exception.Message)" }
+    }
 }
 
 function Import-CwlCore {
@@ -69,20 +111,22 @@ function Import-CwlCore {
     else {
         $params.Path = @($files | ForEach-Object { $_.FullName })
         $params.ReferencedAssemblies = @('System', 'System.Core', 'System.Drawing', 'System.Windows.Forms')
-        # ソースの SHA-256 をキーにして一時フォルダーへコンパイル結果をキャッシュし、2 回目以降の起動を高速化する。
+        # コンパイル結果を「CwlCore_ソースのハッシュ_DLL のハッシュ.dll」の名前で一時フォルダーへキャッシュし、2 回目以降の起動を高速化する。
         # キャッシュが使えない環境 (書き込み制限・実行制御など) では、通常のインメモリコンパイルへ自動的にフォールバックする。
-        $cacheDir = Join-Path ([IO.Path]::GetTempPath()) 'CwlAnalysisTool\cache'
+        $cacheDir = Get-CwlCacheDirectory
         $tmpDll = $null
         try {
             $hash = Get-CwlCoreHash $files
-            $cacheDll = Join-Path $cacheDir "CwlCore_$hash.dll"
-            if (-not [IO.File]::Exists($cacheDll)) {
+            $cacheDll = Find-CwlCoreCache $cacheDir $hash
+            if (-not $cacheDll) {
                 [void][IO.Directory]::CreateDirectory($cacheDir)
                 $tmpDll = Join-Path $cacheDir ("CwlCore_{0}_{1}.tmp.dll" -f $hash, [Guid]::NewGuid().ToString('N').Substring(0, 8))
                 Add-Type @params -OutputAssembly $tmpDll
-                try { [IO.File]::Move($tmpDll, $cacheDll); $tmpDll = $null }
-                catch [IO.IOException] {
-                    if (-not [IO.File]::Exists($cacheDll)) { throw }
+                # コンパイルしている間に別のプロセスが作り終えていれば、それを使う。
+                $cacheDll = Find-CwlCoreCache $cacheDir $hash
+                if (-not $cacheDll) {
+                    $cacheDll = Join-Path $cacheDir "CwlCore_${hash}_$(Get-CwlCacheKey $tmpDll).dll"
+                    [IO.File]::Move($tmpDll, $cacheDll); $tmpDll = $null
                 }
             }
             Add-Type -Path $cacheDll -ErrorAction Stop
@@ -459,11 +503,13 @@ function Clear-CwlTempDirectory {
     <# 過去の異常終了で残った一時ファイルや古いキャッシュを消す。使用中のファイルは削除できないため残る。 #>
     param([Parameter(Mandatory)]$Config)
     $dir = Get-CwlTempDirectory $Config
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return }
-    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'cwl_*.tmp' -File -ErrorAction SilentlyContinue)) {
-        if ($f.LastWriteTime -lt (Get-Date).AddDays(-1)) { try { [IO.File]::Delete($f.FullName) } catch { Write-Verbose "一時ファイルを削除できません: $($f.Name)" } }
+    if (Test-Path -LiteralPath $dir -PathType Container) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'cwl_*.tmp' -File -ErrorAction SilentlyContinue)) {
+            if ($f.LastWriteTime -lt (Get-Date).AddDays(-1)) { try { [IO.File]::Delete($f.FullName) } catch { Write-Verbose "一時ファイルを削除できません: $($f.Name)" } }
+        }
     }
-    $cache = Join-Path $dir 'cache'
+    # キャッシュは、一時フォルダーの設定にかかわらず同じ場所にある。
+    $cache = Get-CwlCacheDirectory
     if (Test-Path -LiteralPath $cache -PathType Container) {
         foreach ($f in @(Get-ChildItem -LiteralPath $cache -Filter 'CwlCore_*.tmp.dll' -File -ErrorAction SilentlyContinue)) {
             if ($f.LastWriteTime -lt (Get-Date).AddDays(-1)) { try { [IO.File]::Delete($f.FullName) } catch { Write-Verbose "キャッシュ一時ファイルを削除できません: $($f.Name)" } }
