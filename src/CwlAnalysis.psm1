@@ -93,6 +93,54 @@ function Find-CwlCoreCache {
     }
 }
 
+function Test-CwlAnsiText {
+    <# Windows の既定の文字コード (ANSI) で表せる文字だけの文字列なら $true。 #>
+    param([string]$Text, [Text.Encoding]$Encoding = [Text.Encoding]::Default)
+    return $Encoding.GetString($Encoding.GetBytes($Text)) -ceq $Text
+}
+
+function New-CwlCompilerDirectory {
+    <#
+      C# のコンパイラが使える名前の、専用の一時フォルダーを作ってパスを返す。作れなければ何も返さない。
+      ほかの利用者と共有する場所にも作るため、名前を毎回変え、ほかの利用者が読み書きできない権限にする。
+    #>
+    param([string[]]$Parent = @($(if ($env:LOCALAPPDATA) { "$env:LOCALAPPDATA\Temp" }), "$env:SystemRoot\Temp", $env:ProgramData))
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $user = $identity.User } finally { $identity.Dispose() }
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    # 利用者のほかは、SYSTEM と Administrators だけに許可する (強制終了で残ったものを、Windows の掃除で消せるようにするため)。
+    foreach ($sid in $user, (New-Object Security.Principal.SecurityIdentifier 'S-1-5-18'), (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544')) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    }
+    foreach ($p in $Parent) {
+        if (-not $p -or -not (Test-CwlAnsiText $p) -or -not [IO.Directory]::Exists($p)) { continue }
+        $dir = Join-Path $p ('CwlAnalysisTool_' + [Guid]::NewGuid().ToString('N'))
+        try { [void][IO.Directory]::CreateDirectory($dir, $acl); return $dir }
+        catch { Write-Verbose "コンパイル用の一時フォルダーを作れません: $($_.Exception.Message)" }
+    }
+}
+
+function Add-CwlType {
+    <#
+      C# のソースをコンパイルして読み込む。引数は Add-Type と同じものをハッシュテーブルで渡す。
+      Windows PowerShell 5.1 のコンパイラ (csc.exe) は、環境変数 TMP / TEMP を ANSI で読む。ANSI で表せない文字
+      (日本語版以外の Windows での日本語、日本語版での「鷗」など) があるとコンパイルに失敗するため、その間だけ別のフォルダーへ切り替える。
+      ソースと出力先のパスには、この制限はない。
+    #>
+    param([Parameter(Mandatory)][hashtable]$Parameter)
+    $temp = @($env:TMP, $env:TEMP, $env:USERPROFILE | Where-Object { $_ }) | Select-Object -First 1
+    $dir = $null
+    if ($PSVersionTable.PSEdition -ne 'Core' -and -not (Test-CwlAnsiText $temp)) { $dir = New-CwlCompilerDirectory }
+    if (-not $dir) { Add-Type @Parameter; return }
+    $old = $env:TMP, $env:TEMP
+    try { $env:TMP = $dir; $env:TEMP = $dir; Add-Type @Parameter }
+    finally {
+        $env:TMP, $env:TEMP = $old
+        try { [IO.Directory]::Delete($dir, $true) } catch { Write-Verbose "コンパイル用の一時フォルダーを削除できません: $($_.Exception.Message)" }
+    }
+}
+
 function Import-CwlCore {
     <# 分析エンジンを現在のプロセスに読み込む。読み込み済みなら何もしない。 #>
     if ('Cwl.Loader' -as [type]) { return }
@@ -121,7 +169,7 @@ function Import-CwlCore {
             if (-not $cacheDll) {
                 [void][IO.Directory]::CreateDirectory($cacheDir)
                 $tmpDll = Join-Path $cacheDir ("CwlCore_{0}_{1}.tmp.dll" -f $hash, [Guid]::NewGuid().ToString('N').Substring(0, 8))
-                Add-Type @params -OutputAssembly $tmpDll
+                Add-CwlType ($params + @{ OutputAssembly = $tmpDll })
                 # コンパイルしている間に別のプロセスが作り終えていれば、それを使う。
                 $cacheDll = Find-CwlCoreCache $cacheDir $hash
                 if (-not $cacheDll) {
@@ -141,7 +189,7 @@ function Import-CwlCore {
             }
         }
     }
-    try { Add-Type @params }
+    try { Add-CwlType $params }
     catch {
         throw "分析エンジンの読み込みに失敗しました。セキュリティソフトによる一時フォルダーへの書き込み制限や、ファイルの欠落がないか確認してください。詳細: $($_.Exception.Message)"
     }
@@ -500,12 +548,16 @@ function Get-CwlTempDirectory {
 }
 
 function Clear-CwlTempDirectory {
-    <# 過去の異常終了で残った一時ファイルや古いキャッシュを消す。使用中のファイルは削除できないため残る。 #>
+    <# 過去の異常終了で残った一時ファイルや古いキャッシュを消す。使用中のファイルは残す。 #>
     param([Parameter(Mandatory)]$Config)
     $dir = Get-CwlTempDirectory $Config
     if (Test-Path -LiteralPath $dir -PathType Container) {
         foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'cwl_*.tmp' -File -ErrorAction SilentlyContinue)) {
-            if ($f.LastWriteTime -lt (Get-Date).AddDays(-1)) { try { [IO.File]::Delete($f.FullName) } catch { Write-Verbose "一時ファイルを削除できません: $($f.Name)" } }
+            if ($f.LastWriteTime -ge (Get-Date).AddDays(-1)) { continue }
+            # 1 日以上開いたままの画面が使っているものは消さない。以前の版の画面が使っているファイルは、使用中でも File.Delete で消えてしまう。
+            # 誰も使っていないときにだけ開ける方法で開き、閉じると同時に消えるようにする。
+            try { (New-Object IO.FileStream $f.FullName, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::None), 1, ([IO.FileOptions]::DeleteOnClose)).Dispose() }
+            catch { Write-Verbose "使用中の、または削除できない一時ファイルを残します: $($f.Name)" }
         }
     }
     # キャッシュは、一時フォルダーの設定にかかわらず同じ場所にある。
@@ -1179,10 +1231,11 @@ $script:Xl = @{
 function Import-CwlNative {
     <# Excel のプロセスと権限を調べる Windows API の定義を読み込む。コンパイルに時間がかかるため、Excel を使うときにだけ行う。 #>
     if ('CwlNative.Window' -as [type]) { return }
-    Add-Type -Namespace CwlNative -Name Window -MemberDefinition @'
+    Add-CwlType @{ Namespace = 'CwlNative'; Name = 'Window'; MemberDefinition = @'
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 [DllImport("advapi32.dll")] public static extern bool IsTokenRestricted(IntPtr token);
 '@
+    }
 }
 
 function ConvertTo-CwlColor {
