@@ -1,0 +1,63 @@
+name: PR2 recheck
+on:
+  push:
+    branches: ['verify/pr2-recheck']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults: { run: { shell: powershell } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: v }
+      - uses: actions/checkout@v4
+        with: { path: repo, ref: main, fetch-depth: 0 }
+      - name: prepare
+        run: |
+          New-Item -ItemType Directory C:\r -Force | Out-Null
+          ./v/_verify/prep.ps1 -Repo "$pwd\repo" -Old d3e1d116576bf681a5bff84669c257cb5290722d -New c1df29fb0bb3af1124717467b2315cac58a41fc1
+          ./v/_verify/data.ps1 -Repo C:\t\new\repo -In C:\v\in
+      - name: startup
+        run: ./v/_verify/startup.ps1 -Result C:\r
+      - name: il
+        if: always()
+        run: ./v/_verify/il.ps1 -Result C:\r
+      - name: cli
+        if: always()
+        run: ./v/_verify/cli.ps1 -OldSrc C:\t\old\tool -NewSrc C:\t\new\tool -OldFake C:\t\old\fake -NewFake C:\t\new\fake -Result C:\r
+      - name: gui
+        if: always()
+        run: |
+          foreach ($v in 'old', 'ol2', 'new') { $r = if ($v -eq 'new') { 'new' } else { 'old' }; powershell -NoProfile -STA -ExecutionPolicy RemoteSigned -File v\_verify\gui.ps1 -Ver $v -Root C:\t\$r\fake -Work C:\v\$v\gui -Out C:\r\gui\$v }
+      - name: window
+        if: always()
+        run: ./v/_verify/window.ps1 -Result C:\r
+      - name: timing
+        if: always()
+        run: ./v/_verify/timing.ps1 -Result C:\r
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: compare, path: 'C:\r' }
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy: { fail-fast: false, matrix: { ref: [d3e1d116576bf681a5bff84669c257cb5290722d, c1df29fb0bb3af1124717467b2315cac58a41fc1] } }
+    defaults: { run: { shell: powershell } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}' }
+      - run: |
+          foreach ($s in 'Unit', 'Integration', 'Gui', 'Excel') { ./tests/Run-Tests.ps1 -Suite $s -Parallel 2 -ResultPath "TestResults-$s.json"; "exit $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+      - shell: cmd
+        env: { CWL_NOPAUSE: "1" }
+        run: |
+          call Start.bat -Version
+          call Start-CLI.bat -InputPath samples\LogsInsights -OutputPath output -SearchPattern "ERROR|Exception" -Regex -NoExcel -Csv
+          echo exit %ERRORLEVEL%
+      - run: ./tests/Performance/Measure-Performance.ps1 -Records 10000 -ResultPath perf-result.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'tests-${{ matrix.ref }}', path: "*.json" }
