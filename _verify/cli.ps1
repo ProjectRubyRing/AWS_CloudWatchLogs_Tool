@@ -1,5 +1,5 @@
 ﻿# CLI の実行結果を、旧版 (2 回) と新版で比べる。
-param([string]$OldSrc, [string]$NewSrc, [string]$OldFake, [string]$NewFake, [string]$Result)
+param([string]$OldSrc, [string]$NewSrc, [string]$OldFake, [string]$NewFake, [string]$Result, [string]$Only = '')
 . "$PSScriptRoot\common.ps1"
 $in = 'C:\v\in'
 $cases = [ordered]@{}
@@ -84,6 +84,7 @@ foreach ($ver in 'old', 'ol2', 'new') {
     $src = if ($ver -eq 'new') { $NewSrc } else { $OldSrc }; $fsrc = if ($ver -eq 'new') { $NewFake } else { $OldFake }
     $tmp = "C:\v\$ver\temp"; [void](New-Item -ItemType Directory -Path $tmp -Force)
     foreach ($s in $src, $fsrc) { $r = Invoke-Tool -Arguments "-NoProfile -NonInteractive -STA -ExecutionPolicy RemoteSigned -File ""$s\Main.ps1"" -Version" -Cwd 'C:\' -Env @{ TEMP = $tmp; TMP = $tmp; FAKEXL_SRC = "$PSScriptRoot\FakeExcel.cs" }; if ($r.Code -ne 0) { throw "warmup: $($r.Out) $($r.Err)" } }
+    if ($Only -eq 'real') { $fake.Clear() } elseif ($Only -eq 'fake') { $cases.Clear() }
     $all = @($cases.Keys | ForEach-Object { , @($_, $cases[$_], $false) }) + @($fake.Keys | ForEach-Object { , @($_, $fake[$_], $true) })
     $q = New-Object Collections.Queue; foreach ($c in $all) { $q.Enqueue($c) }; $act = New-Object 'System.Collections.Generic.List[object]'
     while ($q.Count -or $act.Count) {
