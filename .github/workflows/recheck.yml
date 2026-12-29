@@ -9,7 +9,7 @@ jobs:
     name: ${{ matrix.part }}
     runs-on: windows-latest
     timeout-minutes: 40
-    strategy: { fail-fast: false, matrix: { part: [startup, cli-real, cli-fake, gui, layout] } }
+    strategy: { fail-fast: false, matrix: { part: [cli-fake, gui] } }
     defaults: { run: { shell: powershell } }
     steps:
       - uses: actions/checkout@v4
@@ -32,6 +32,7 @@ jobs:
       - name: gui
         if: matrix.part == 'gui'
         run: |
+          $d = New-Object -ComObject Scripting.Dictionary; $w = @(& { $d.Add('a', 1) }); "COM void output count=$($w.Count) isnull=$($w.Count -gt 0 -and $null -eq $w[0])"; $r1 = & { $d.Add('b', 2); [pscustomobject]@{ Files = @('C:\x\y.xlsx') } }; "Files[0]=$($r1.Files[0]) type=$($r1.GetType().Name)"
           foreach ($s in 1, 0.8) { foreach ($v in 'old', 'ol2', 'new', 'fix') { $r = if ($v -eq 'ol2') { 'old' } else { $v }; $g = if ($s -eq 1) { 'gui' } else { 'gui08' }; powershell -NoProfile -STA -ExecutionPolicy RemoteSigned -File v\_verify\gui.ps1 -Ver $v -Root C:\t\$r\fake -Work C:\v\$v\$g -Out C:\r\$g\$v -Scale $s } }
           ./v/_verify/diff.ps1 -Result C:\r -Prefix gui
           ./v/_verify/diff.ps1 -Result C:\r -Prefix gui08

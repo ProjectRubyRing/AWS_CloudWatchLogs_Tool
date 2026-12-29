@@ -117,6 +117,8 @@ namespace FakeXl
             if (binder.Name == "Delete") _sheets--;
             if (_path.EndsWith("Workbooks", StringComparison.Ordinal) && binder.Name == "Add") { _sheets = 1; _child.Clear(); }
             Log("CALL " + _path + "." + log);
+            // Excel の型定義で戻り値がないメソッドは、何も返さない。
+            if (binder.Name == "SaveAs" || binder.Name == "Close" || binder.Name == "Quit" || binder.Name == "Activate") { result = System.Management.Automation.Internal.AutomationNull.Value; return true; }
             result = call.Length > 200 ? Child(call.Substring(0, 200)) : Child(call);
             return true;
         }
