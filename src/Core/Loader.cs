@@ -116,7 +116,7 @@ namespace Cwl
                 return;
             }
             string delim = string.Equals(f.Spec.Delimiter, "auto", StringComparison.OrdinalIgnoreCase) ? null : f.Spec.Delimiter;
-            f.Format = CsvFormatDetector.Detect(f.Path, FileProbe.GetEncoding(f.Probe.EncodingName), delim, f.Spec.HasHeader, o.ColumnAliases, o.SampleRecords);
+            f.Format = CsvFormatDetector.Detect(f.Path, FileProbe.GetEncoding(f.Probe.EncodingName), delim, f.Spec.HasHeader, o.ColumnAliases, o.SampleRecords, f.Spec.EpochUnit, f.Spec.TimestampFormat);
             foreach (string w in f.Format.Warnings) f.Warnings.Add(w);
             ApplyMapping(f);
         }
@@ -152,6 +152,10 @@ namespace Cwl
                 if (m.Value.Length > 0)
                 {
                     target = f.FindColumn(m.Value);
+                    // 書式の指定などでヘッダーなしに変わると、列名は「列1」などになる。1 行目を見出しとみなしていたときの列名でも、同じ位置の列を指せるようにする。
+                    if (target < 0)
+                        foreach (ColumnInfo c in CsvFormatDetector.BuildColumns(f.Format.FirstRow, null, true))
+                            if (string.Equals(c.Name, m.Value, StringComparison.OrdinalIgnoreCase)) target = c.Index;
                     if (target < 0) throw new CwlException("MAPPING", "列「" + m.Value + "」が見つかりません (" + f.Name + ")。");
                 }
                 f.MappingOverridden = true;
@@ -709,12 +713,12 @@ namespace Cwl
 
             private void MarkContentGroup(LogStore store, List<int> group, LoadResult result)
             {
-                // イベント ID が異なるレコードは別のイベントと確定できるため、ひとまとまりの「正当な繰り返し」とみなす。
+                // イベント ID または @ptr が異なるレコードは別のイベントと確定できるため、ひとまとまりの「正当な繰り返し」とみなす。
                 Dictionary<int, List<int>> bySource = new Dictionary<int, List<int>>();
                 List<int> keysInOrder = new List<int>();
                 for (int i = 0; i < group.Count; i++)
                 {
-                    int key = _kind[group[i]] == 1 ? -1 : store.Index[group[i]].FileId;
+                    int key = _kind[group[i]] != 0 ? -1 : store.Index[group[i]].FileId;
                     List<int> l;
                     if (!bySource.TryGetValue(key, out l)) { l = new List<int>(); bySource[key] = l; keysInOrder.Add(key); }
                     l.Add(group[i]);

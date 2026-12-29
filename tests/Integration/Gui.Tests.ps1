@@ -6,7 +6,11 @@ Import-Module (Join-Path (Get-RepoRoot) 'src\Gui.psm1'); Import-LogGenerator
 $dir = New-TestDirectory; $n = "`n"
 $gen = [CwlTest.LogGenerator]::Write((Join-Path $dir 'ログ.csv'), 3000, (New-Object DateTime 2026, 12, 26, 1, 0, 0), 3600, 9, $true, 'insights', $true, 1.0)
 $custom = Write-TestFile (Join-Path $dir '独自.csv') "when,what,other${n}2026-12-26 01:00:00,first message here,ALT-1${n}2026-12-26 01:00:01,second message here,ALT-2"
-$ctx = @{ Dir = $dir; Custom = $custom; Gen = $gen; Excel = ($null -ne [Type]::GetTypeFromProgID('Excel.Application')) }
+$noHeader = Write-TestFile (Join-Path $dir '見出しなし.csv') "12/26/2026 01:00:00,hello there from the service${n}12/26/2026 01:00:01,second line from the service"
+# 上の 2 つと列構成が同じで、内容が異なるファイル
+$custom2 = Write-TestFile (Join-Path $dir '独自2.csv') "when,what,other${n}2026-12-26 02:00:00,third message here,ALT-3"
+$noHeader2 = Write-TestFile (Join-Path $dir '見出しなし2.csv') "12/26/2026 02:00:00,another file from the service${n}12/26/2026 02:00:01,fourth line from the service"
+$ctx = @{ Dir = $dir; Custom = $custom; Custom2 = $custom2; NoHeader = $noHeader; NoHeader2 = $noHeader2; Gen = $gen; Excel = ($null -ne [Type]::GetTypeFromProgID('Excel.Application')) }
 
 Show-CwlGui -Config (Get-CwlConfig) -InputPath @(Join-Path $dir 'ログ.csv') -OutputPath (Join-Path $dir '出力') -LogDirectory (Join-Path $dir 'logs') -TestScript {
     param($u)
@@ -38,6 +42,26 @@ Show-CwlGui -Config (Get-CwlConfig) -InputPath @(Join-Path $dir 'ログ.csv') -O
         It '列の割り当てを変更して読み込み直す' {
             $u.Files.Clear(); $u.NeedLoad = $true; $u.StartBox.Text = ''; $u.EndBox.Text = ''; $u.ExpressionBox.Text = ''; $u.SearchGrid.Rows.Clear(); $u.ExcludeGrid.Rows.Clear(); Add-UiFiles @($ctx.Custom); Wait-UiIdle; Assert-Match '確認してください' $u.FormatBox.Text
             $u.MapGrid.Rows[1].Cells['column'].Value = 'other'; $u.InputZoneBox.SelectedItem = 'JST (日本標準時)'; Save-UiMapping; Wait-UiIdle; Start-UiAnalysis; Wait-UiIdle; $u.ViewBox.SelectedItem = '全件'; Assert-Equal 'ALT-1' $u.Grid.RecordAt(0).Message; Assert-Equal (Get-Ticks '2026-12-26T01:00:00+09:00') $u.Grid.RecordAt(0).Index.UtcTicks
+        }
+        It 'ヘッダーのない CSV で、日時の書式と日時列をまとめて指定できる' {
+            $u.Files.Clear(); $u.NeedLoad = $true; Add-UiFiles @($ctx.NoHeader); Wait-UiIdle; Assert-Match 'ヘッダーあり' $u.FormatBox.Text
+            $u.TsFormatBox.Text = 'MM/dd/yyyy HH:mm:ss'; $u.MapGrid.Rows[0].Cells['column'].Value = '12/26/2026 01:00:00'; Save-UiMapping; Wait-UiIdle; Assert-Match 'ヘッダーなし' $u.FormatBox.Text; Assert-Equal '列1' $u.MapGrid.Rows[0].Cells['column'].Value
+            Start-UiAnalysis; Wait-UiIdle; Assert-Equal $null $u.LastError; $u.ViewBox.SelectedItem = '全件'; Assert-Equal 2 $u.Grid.RowCount; Assert-Equal 'hello there from the service' $u.Grid.RecordAt(0).Message; Assert-True $u.Grid.RecordAt(0).HasTime
+        }
+        It '列の割り当てを、列構成が同じ他のファイルにもまとめて適用する' {
+            $u.Files.Clear(); $u.NeedLoad = $true; Add-UiFiles @($ctx.Custom, $ctx.Custom2); Wait-UiIdle; Assert-Equal 2 $u.Files.Count; Assert-True $u.ApplyAllBox.Checked
+            $u.MapGrid.Rows[1].Cells['column'].Value = 'other'; Save-UiMapping; Wait-UiIdle
+            foreach ($f in $u.Files) { Assert-Equal '' $f.Info.FatalError; Assert-Equal 'other' $f.Info.ColumnNames[$f.Info.Format.RoleIndex('message')] $f.Path }
+        }
+        It 'ヘッダーのない CSV が複数あっても、片方の割り当てを他方に適用できる' {
+            $u.Files.Clear(); $u.NeedLoad = $true; Add-UiFiles @($ctx.NoHeader, $ctx.NoHeader2); Wait-UiIdle
+            # 最初は 1 行目の値が列名になるため、1 つずつ指定する。適用後は同じ列名になり、もう一度適用すると両方が対象になる。
+            foreach ($k in 0, 1, 0) {
+                $u.FileList.SelectedIndices.Clear(); $u.FileList.Items[$k].Selected = $true; [Windows.Forms.Application]::DoEvents()
+                $u.TsFormatBox.Text = 'MM/dd/yyyy HH:mm:ss'; $u.MapGrid.Rows[0].Cells['column'].Value = $u.Files[$k].Info.ColumnNames[0]; Save-UiMapping; Wait-UiIdle
+            }
+            foreach ($f in $u.Files) { Assert-Equal '' $f.Info.FatalError $f.Path; Assert-True (-not $f.Info.Format.HasHeader); Assert-Equal 0 $f.Info.Format.RoleIndex('timestamp') }
+            Assert-Equal '列1' $u.Files[1].Settings['mapping']['timestamp']
         }
         It 'キャンセルした後も操作を続けられる' {
             $u.Files.Clear(); $u.NeedLoad = $true; Add-UiFiles @(Join-Path $ctx.Dir 'ログ.csv'); Wait-UiIdle; $u.LevelList.SetItemChecked(7, $true); Start-UiAnalysis; $u.CancelButton.PerformClick(); Wait-UiIdle; Assert-Equal 'CANCELLED' $u.LastError.Code; Assert-True $u.RunButton.Enabled; Start-UiAnalysis; Wait-UiIdle; Assert-Equal $null $u.LastError; Assert-Equal '3,000' $u.Kpi.total.Text

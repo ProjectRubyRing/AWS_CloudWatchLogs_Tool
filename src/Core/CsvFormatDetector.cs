@@ -21,7 +21,10 @@ namespace Cwl
         public string AggKind = "";
         public int NonEmpty;
         public int Numeric;
+        /// <summary>日時と読める値の数 (指定された書式・単位、または組み込みの解析のどちらかで読めるもの)。</summary>
         public int TimeLike;
+        /// <summary>読み込みと同じ解釈で日時と読める値の数。書式・単位の指定がなければ TimeLike と同じ。</summary>
+        public int TimeInFormat;
         public int JsonLike;
         public int MultiLine;
         public long TotalLength;
@@ -48,6 +51,8 @@ namespace Cwl
         public bool HeaderOnly;
         public char Delimiter = ',';
         public ColumnInfo[] Columns = new ColumnInfo[0];
+        /// <summary>ヘッダーなしと判定した場合の 1 行目の値。</summary>
+        internal string[] FirstRow = new string[0];
         public string TimestampSample = "";
         public string TimestampKind = "";
         public int SampleRecords;
@@ -118,6 +123,12 @@ namespace Cwl
         /// <summary>ファイル先頭を読み、区切り文字・ヘッダー有無・形式・列の役割を判定する。</summary>
         public static FormatInfo Detect(string path, Encoding encoding, string delimiter, string hasHeader, IDictionary<string, string[]> extraAliases, int sampleRecords)
         {
+            return Detect(path, encoding, delimiter, hasHeader, extraAliases, sampleRecords, EpochUnit.Auto, null);
+        }
+
+        /// <summary>日時の書式や Epoch の単位が指定されている場合は、1 行目や各列の値が日時かどうかを、その指定で判定する。</summary>
+        public static FormatInfo Detect(string path, Encoding encoding, string delimiter, string hasHeader, IDictionary<string, string[]> extraAliases, int sampleRecords, EpochUnit epochUnit, string timestampFormat)
+        {
             List<string[]> best = null;
             char bestDelim = ',';
             if (!string.IsNullOrEmpty(delimiter)) { bestDelim = ParseDelimiter(delimiter); best = ReadSample(path, encoding, bestDelim, sampleRecords); }
@@ -133,7 +144,7 @@ namespace Cwl
                 }
                 if (sampleRecords > 60) best = ReadSample(path, encoding, bestDelim, sampleRecords);
             }
-            FormatInfo info = Analyze(best, hasHeader, extraAliases);
+            FormatInfo info = Analyze(best, hasHeader, extraAliases, epochUnit, timestampFormat);
             info.Delimiter = bestDelim;
             if (string.IsNullOrEmpty(delimiter) && bestDelim != ',') info.Reasons.Add("区切り文字は" + info.DelimiterLabel + "と推定");
             return info;
@@ -187,7 +198,7 @@ namespace Cwl
         {
             string k = JsonDocument.NormalizeName(header ?? "");
             if (k.Length == 0) return "";
-            if (header == "@log") return Roles.LogGroup; // Insights の @log は「アカウントID:ロググループ名」
+            if (string.Equals(header, "@log", StringComparison.OrdinalIgnoreCase)) return Roles.LogGroup; // Insights の @log は「アカウントID:ロググループ名」
             if (extra != null)
                 foreach (KeyValuePair<string, string[]> e in extra)
                     foreach (string a in e.Value) if (JsonDocument.NormalizeName(a) == k) return e.Key;
@@ -206,7 +217,7 @@ namespace Cwl
             return 99;
         }
 
-        private static FormatInfo Analyze(List<string[]> rows, string hasHeader, IDictionary<string, string[]> extra)
+        private static FormatInfo Analyze(List<string[]> rows, string hasHeader, IDictionary<string, string[]> extra, EpochUnit epochUnit, string timestampFormat)
         {
             FormatInfo r = new FormatInfo();
             if (rows.Count == 0)
@@ -216,22 +227,28 @@ namespace Cwl
                 r.Reasons.Add("レコードが 1 件もありません");
                 return r;
             }
-            TimestampParser tp = new TimestampParser(TimeZoneInfo.Utc, EpochUnit.Auto, null);
+            // 書式や単位の指定があれば、読み込みと同じ解釈で調べる。タイムゾーンは UTC のままとする (夏時間で存在しない時刻を、日時ではないと誤らないため)。
+            TimestampParser builtIn = new TimestampParser(TimeZoneInfo.Utc, EpochUnit.Auto, null);
+            bool specified = epochUnit != EpochUnit.Auto || !string.IsNullOrWhiteSpace(timestampFormat);
+            TimestampParser tp = specified ? new TimestampParser(TimeZoneInfo.Utc, epochUnit, timestampFormat) : builtIn;
             string[] first = rows[0];
             bool header;
             if (string.Equals(hasHeader, "true", StringComparison.OrdinalIgnoreCase)) header = true;
             else if (string.Equals(hasHeader, "false", StringComparison.OrdinalIgnoreCase)) header = false;
             else
             {
-                header = true;
-                foreach (string v in first) if (IsTime(tp, v)) { header = false; break; }
+                header = !HasTime(tp, first);
                 if (!header)
                 {
                     r.Reasons.Add("1 行目に日時の値が含まれるため、ヘッダーなしと判定");
                     r.Warnings.Add("ヘッダー行がありません。列名を「列1」「列2」… として扱います。");
                 }
+                // 指定が誤っていると 1 行目のログを見出しとして失うため、黙って進めずに知らせる。
+                else if (specified && HasTime(builtIn, first))
+                    r.Warnings.Add("1 行目に日時と読める値がありますが、指定された日時の書式や Epoch の単位に合わないため、見出しとして扱います。1 行目もログの場合は、書式と単位の指定を確認してください。");
             }
             r.HasHeader = header;
+            if (!header) r.FirstRow = first;
             string[] names = new string[first.Length];
             for (int i = 0; i < names.Length; i++) names[i] = header ? first[i] : "";
             r.Columns = BuildColumns(names, r.Warnings, header);
@@ -241,7 +258,7 @@ namespace Cwl
             for (int i = start; i < rows.Count; i++)
             {
                 string[] f = rows[i];
-                for (int c = 0; c < f.Length && c < r.Columns.Length; c++) Observe(r.Columns[c], f[c], tp);
+                for (int c = 0; c < f.Length && c < r.Columns.Length; c++) Observe(r.Columns[c], f[c], tp, builtIn);
             }
             AssignRoles(r, extra);
             Classify(r);
@@ -297,7 +314,13 @@ namespace Cwl
             return year >= 2000 && year <= 2100;
         }
 
-        private static void Observe(ColumnInfo c, string v, TimestampParser tp)
+        private static bool HasTime(TimestampParser tp, string[] row)
+        {
+            foreach (string v in row) if (IsTime(tp, v)) return true;
+            return false;
+        }
+
+        private static void Observe(ColumnInfo c, string v, TimestampParser tp, TimestampParser builtIn)
         {
             if (Text.IsNullLike(v)) return;
             c.NonEmpty++;
@@ -305,7 +328,10 @@ namespace Cwl
             if (c.Sample.Length == 0) c.Sample = Text.Left(v, 200);
             double d;
             if (double.TryParse(v, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out d)) c.Numeric++;
-            if (IsTime(tp, v)) c.TimeLike++;
+            bool inFormat = IsTime(tp, v);
+            if (inFormat) c.TimeInFormat++;
+            // 指定と異なる書式の日時の列を本文などと取り違えないように、組み込みの解析で読めるものも数える。
+            if (inFormat || (tp != builtIn && IsTime(builtIn, v))) c.TimeLike++;
             int i = 0;
             while (i < v.Length && char.IsWhiteSpace(v[i])) i++;
             if (i < v.Length && v[i] == '{' && v.TrimEnd().EndsWith("}", StringComparison.Ordinal))
@@ -422,9 +448,11 @@ namespace Cwl
             bool tsByName = ts >= 0, msgByName = msg >= 0;
             if (ts < 0)
             {
+                // 日時列は指定された書式で読み込むため、その書式に合う列を優先する。
                 int best = -1;
                 for (int i = 0; i < cols.Length; i++)
-                    if (cols[i].Role.Length == 0 && cols[i].NonEmpty > 0 && cols[i].TimeLike * 10 >= cols[i].NonEmpty * 8 && (best < 0 || cols[i].TimeLike > cols[best].TimeLike)) best = i;
+                    if (cols[i].Role.Length == 0 && cols[i].NonEmpty > 0 && cols[i].TimeLike * 10 >= cols[i].NonEmpty * 8
+                        && (best < 0 || cols[i].TimeInFormat > cols[best].TimeInFormat || (cols[i].TimeInFormat == cols[best].TimeInFormat && cols[i].TimeLike > cols[best].TimeLike))) best = i;
                 if (best >= 0)
                 {
                     cols[best].Role = Roles.Timestamp;
@@ -432,7 +460,7 @@ namespace Cwl
                     r.Reasons.Add("「" + cols[best].Name + "」の値の多くが日時として解析できるため、日時列と推定");
                 }
             }
-            else if (cols[ts].NonEmpty > 0 && cols[ts].TimeLike == 0)
+            else if (cols[ts].NonEmpty > 0 && cols[ts].TimeInFormat == 0)
             {
                 r.NeedsReview = true;
                 r.Warnings.Add("日時列「" + cols[ts].Name + "」の値を日時として解析できません。列マッピングまたは日時書式を確認してください。");

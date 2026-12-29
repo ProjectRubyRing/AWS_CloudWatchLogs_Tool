@@ -374,8 +374,8 @@ namespace Cwl
         internal const uint BuiltInStatus = 1U << 3;
         internal const string DefaultContinuationPattern = @"^(?:\s+at\s+[\w$.<>/@]+|\s*\.{3}\s+\d+\s+(?:more|common frames omitted)|Caused by:\s|\s*Suppressed:\s)";
         private const string ExceptionPattern = @"(?<![\w$.])(?:[A-Za-z_$][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error|Throwable)\b|\b[A-Z][A-Za-z0-9]*(?:Exception|Error):\s";
-        // 「exited with status 137」のような終了コードを、HTTP ステータスと取り違えない。
-        private const string StatusPattern = @"(?:\bHTTP(?:/\d(?:\.\d)?)?""?\s+|(?<!\bexit(?:ed|ing)?(?:\s+with)?\s+)\b(?:http[_ ]?)?status(?:[_ ]?code)?\s*[=:]?\s*|\bresponse[_ ]?code\s*[=:]?\s*)(?<s>[1-5]\d{2})\b";
+        // 「exited with status 137」「terminated with status 137」のような終了コードを、HTTP ステータスと取り違えない。
+        private const string StatusPattern = @"(?:\bHTTP(?:/\d(?:\.\d)?)?""?\s+|(?<!\b(?:exit(?:ed|ing)?|kill(?:ed|ing)?|terminat(?:ed|ing)|stopp(?:ed|ing)|abort(?:ed|ing)?|died|process)(?:\s+with)?\s+)\b(?:http[_ ]?)?status(?:[_ ]?code)?\s*[=:]?\s*|\bresponse[_ ]?code\s*[=:]?\s*)(?<s>[1-5]\d{2})\b";
         private const string AccessPattern = @"""(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+\S+(?:\s+HTTP/\d(?:\.\d)?)?""\s+(?<s>[1-5]\d{2})\b";
         private const RegexOptions RxOpt = RegexOptions.CultureInvariant | RegexOptions.Compiled;
 

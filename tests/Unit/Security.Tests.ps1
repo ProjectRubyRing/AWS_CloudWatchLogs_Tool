@@ -98,7 +98,10 @@ Describe '数式・制御文字への対策' {
             Assert-Equal 0 @(Get-ChildItem -LiteralPath $dir -Filter 'cancel*').Count
         } finally { Close-CwlSession $s }
     }
-    It '通常の文字列は変更しない' { Assert-Equal 'a=b' ([Cwl.CellText]::Guard('a=b')); Assert-Equal '' ([Cwl.CellText]::Guard('')) }
+    It '通常の文字列は変更しない' { Assert-Equal 'a=b' ([Cwl.CellText]::Guard('a=b')); Assert-Equal '' ([Cwl.CellText]::Guard('')); Assert-Equal "`tplain" ([Cwl.CellText]::Guard("`tplain")) }
+    It '先頭の空白やタブ、改行の後ろにある数式も文字列として扱う' {
+        foreach ($t in "`t=1+1", "`r=HYPERLINK(A1)", "  -1+2", "`n@SUM(A1)") { Assert-Equal "'$t" ([Cwl.CellText]::Guard($t)) $t }
+    }
     It '制御文字を見える記号に置き換え、壊れた文字を補う' { Assert-Equal "a`nb`nc    d$([char]0x241B)[0m$([char]0x2400)" ([Cwl.CellText]::Normalize("a`r`nb`rc`td$([char]27)[0m$([char]0)")); Assert-Equal "$([char]0xFFFD)x" ([Cwl.CellText]::Normalize("$([char]0xD800)x")); Assert-Equal '😀' ([Cwl.CellText]::Normalize('😀')) }
     It 'CSV 出力でも、数式として解釈される値を保護し、元に戻せる' {
         Import-Module (Join-Path $root 'src\ExcelExporter.psm1')

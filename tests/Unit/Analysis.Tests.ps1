@@ -72,6 +72,10 @@ Describe '例外とスタックトレース' {
         $s = Invoke-TestAnalysis (New-LogCsv @(1..20 | ForEach-Object { @{ t = $_; m = "ERROR Request ID: REQ-$($_ * 7919) failed after $(10000 + $_)ms from 192.0.2.$_" } }))
         try { Assert-Equal 1 $s.Analysis.Errors.Count; $e = $s.Analysis.Errors[0]; Assert-Equal 20 $e.Count; Assert-Match '<REQUEST_ID>.*<DURATION>.*<IP>' $e.Normalized; Assert-Match 'REQ-7919' (Get-TestRecords $s)[$e.FirstSeq].Message } finally { Close-CwlSession $s }
     }
+    It '数字を含まない X-Ray の Trace ID も同じ種類にまとめる' {
+        $s = Invoke-TestAnalysis (New-LogCsv @(@{ t = 0; m = 'ERROR trace 1-aaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbb' }, @{ t = 1; m = 'ERROR trace 1-bbbbbbbb-cccccccccccccccccccccccc' }))
+        try { Assert-Equal 1 $s.Analysis.Errors.Count; Assert-Equal 2 $s.Analysis.Errors[0].Count; Assert-Match '<TRACE_ID>' $s.Analysis.Errors[0].Normalized } finally { Close-CwlSession $s }
+    }
     It '短縮表記の IPv6 アドレスも正規化して同じ種類のエラーにまとめる' {
         $s = Invoke-TestAnalysis (New-LogCsv @(@{ t = 0; m = 'ERROR connect failed from 2001:db8::1' }, @{ t = 1; m = 'ERROR connect failed from 2001:db8:85a3::8a2e:370:7334' }))
         try { Assert-Equal 1 $s.Analysis.Errors.Count; Assert-Equal 2 $s.Analysis.Errors[0].Count; Assert-Match '<IP>' $s.Analysis.Errors[0].Normalized } finally { Close-CwlSession $s }
@@ -97,7 +101,7 @@ Describe '事象の検出 (プリセット)' {
 
 Describe 'HTTP ステータス' {
     It 'アクセスログ・本文・JSON から取り出し、終了コードと取り違えない' {
-        $c = @(@('192.0.2.1 - - [26/Dec/2026:10:00:00 +0900] "GET /a HTTP/1.1" 502 12 "-" "curl"', 502), @('INFO status=404 path=/x', 404), @('{"httpStatus":503}', 503), @('Container exited with status 137', 0), @('process exit status 255', 0), @('INFO 200 records updated', 0))
+        $c = @(@('192.0.2.1 - - [26/Dec/2026:10:00:00 +0900] "GET /a HTTP/1.1" 502 12 "-" "curl"', 502), @('INFO status=404 path=/x', 404), @('{"httpStatus":503}', 503), @('Container exited with status 137', 0), @('process exit status 255', 0), @('terminated with status 137', 0), @('process status 137', 0), @('INFO 200 records updated', 0))
         $s = Invoke-TestAnalysis (New-LogCsv @($c | ForEach-Object { @{ t = 0; m = $_[0] } })); try { $r = Get-TestRecords $s } finally { Close-CwlSession $s }; for ($i = 0; $i -lt $c.Count; $i++) { Assert-Equal $c[$i][1] ([int]$r[$i].Index.HttpStatus) $c[$i][0] }
     }
 }
@@ -110,6 +114,12 @@ Describe '重複' {
         foreach ($c in @('none', 4), @('byId', 4), @('acrossFiles', 3), @('all', 2)) { $s = Invoke-TestAnalysis @($a, $b) @{ dedup = $c[0] }; try { Assert-Equal $c[1] $s.Filter.Displayed "dedup=$($c[0])"; Assert-True $s.Filter.IsConsistent } finally { Close-CwlSession $s } }
     }
     It 'イベント ID が同じものだけを除外する' { $a = Write-TestFile (Join-Path $dir 'd3.csv') "timestamp,message,eventId${n}1798246800000,same,E1${n}1798246800000,same,E2${n}1798246800000,same,E1"; $s = Invoke-TestAnalysis $a @{ dedup = 'byId' }; try { Assert-Equal 2 $s.Filter.Displayed; Assert-Equal 1 $s.Filter.Duplicate } finally { Close-CwlSession $s } }
+    It '@ptr が異なるレコードは、内容が同じでも別ファイル間の重複にしない' {
+        $a = Write-TestFile (Join-Path $dir 'p1.csv') "@timestamp,@message,@ptr${n}2026-12-26 01:00:00.000,INFO same,ptr-1"
+        $b = Write-TestFile (Join-Path $dir 'p2.csv') "@timestamp,@message,@ptr${n}2026-12-26 01:00:00.000,INFO same,ptr-2"
+        $s = Invoke-TestAnalysis @($a, $b) @{ dedup = 'acrossFiles' }
+        try { Assert-Equal 2 $s.Filter.Displayed; Assert-Equal 0 $s.Load.DuplicateAcrossFiles } finally { Close-CwlSession $s }
+    }
 }
 
 Describe '相関と異常の候補' {

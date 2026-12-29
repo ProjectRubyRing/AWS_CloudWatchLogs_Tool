@@ -292,18 +292,23 @@ function Save-UiMapping {
     if ($null -eq $f -or $null -eq $f.Info -or $null -ne $u.Job) { return }
     [void]$u.MapGrid.EndEdit(); [void]$u.MetricGrid.EndEdit()
     $targets = @($f); if ($u.ApplyAllBox.Checked) { $targets = @($f) + @($u.Files | Where-Object { -not [object]::ReferenceEquals($_, $f) -and $null -ne $_.Info -and ($_.Info.ColumnNames -join "`t") -eq ($f.Info.ColumnNames -join "`t") }) }
+    $info = $f.Info   # 判定し直すために、ループの中で $f.Info を消す。2 つ目以降のファイルでも使えるように控えておく。
     foreach ($t in $targets) {
         foreach ($k in 'encoding', 'delimiter', 'hasHeader', 'kind', 'epochUnit') { $t.Settings[$k] = $u.MapChoices[$k][[string]$u.MapCombos[$k].SelectedItem] }
         $t.Settings['timestampFormat'] = $u.TsFormatBox.Text.Trim()
         if ([object]::ReferenceEquals($t, $f)) { $t.Settings['label'] = $u.LabelBox.Text.Trim() }
         $map = $t.Settings['mapping']
         foreach ($row in $u.MapGrid.Rows) {
-            $value = [string]$row.Cells['column'].Value; $at = $f.Info.Format.RoleIndex([string]$row.Tag)
-            $auto = if ($at -ge 0) { $f.Info.ColumnNames[$at] } else { '(なし)' }
+            $value = [string]$row.Cells['column'].Value; $at = $info.Format.RoleIndex([string]$row.Tag)
+            $auto = if ($at -ge 0) { $info.ColumnNames[$at] } else { '(なし)' }
             if ($value -ne $auto) { $map[[string]$row.Tag] = if ($value -eq '(なし)') { '' } else { $value } }
         }
         if (-not [object]::ReferenceEquals($t, $f)) {
-            foreach ($mk in @($f.Settings['mapping'].Keys)) { $map[$mk] = $f.Settings['mapping'][$mk] }
+            foreach ($mk in @($f.Settings['mapping'].Keys)) {
+                # ヘッダーのないファイルでは、1 行目の値で列を割り当てていることがある。その値は他のファイルにはないため、同じ列の今の名前で渡す。
+                $value = $f.Settings['mapping'][$mk]; $at = $info.Format.RoleIndex($mk)
+                $map[$mk] = if ($value -and $at -ge 0 -and $info.ColumnNames -notcontains $value) { $info.ColumnNames[$at] } else { $value }
+            }
         }
         $m = $t.Settings['metricColumns']; $m.Clear()
         foreach ($row in $u.MetricGrid.Rows) { if ($row.Cells['use'].Value) { $m[[string]$row.Cells['name'].Value] = if ($row.Cells['unit'].Value -eq '換算しない') { '' } else { [string]$row.Cells['unit'].Value } } }
@@ -1010,9 +1015,15 @@ function New-UiForm {
             $u = $script:ui
             if ($null -eq $u.Job) { return }
             if ((Show-UiMessage '処理を実行中です。中止して終了しますか?' 'Question' 'YesNo') -ne 'Yes') { $e.Cancel = $true; return }
-            # Excel の後始末まで終わるのを待ってから閉じる。
-            $u.Progress.Cancel(); $limit = [DateTime]::UtcNow.AddSeconds(30)
-            while (-not $u.Job.Handle.IsCompleted -and [DateTime]::UtcNow -lt $limit) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
+            # Excel の後始末まで終わるのを待ってから閉じる。完了時に Job は null になるため、Handle を直接読まない。
+            $u.Progress.Cancel()
+            $wait = {
+                param([int]$Seconds)
+                $limit = [DateTime]::UtcNow.AddSeconds($Seconds)
+                while ($null -ne $u.Job -and -not $u.Job.Handle.IsCompleted -and [DateTime]::UtcNow -lt $limit) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
+            }
+            & $wait 30
+            if ($null -ne $u.Job -and -not $u.Job.Handle.IsCompleted) { try { $u.Job.PowerShell.Stop() } catch { Write-Verbose $_.Exception.Message }; & $wait 20 }
         })
     return $form
 }

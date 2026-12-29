@@ -441,11 +441,24 @@ namespace Cwl
         {
             if (_fixed) return _base;
             utcTicks = Math.Max(0, Math.Min(utcTicks, DateTime.MaxValue.Ticks));
-            long q = utcTicks / (TimeSpan.TicksPerMinute * 15);
+            // 15 分単位でキャッシュする。切り替えの瞬間をまたぐ枠は、先に見た側のオフセットを
+            // 反対側へ流用すると現地時刻が 1 時間ずれるため、枠の両端が同じときだけ覚える。
+            long quantum = TimeSpan.TicksPerMinute * 15;
+            long q = utcTicks / quantum;
             if (q == _hour) return _off;
-            _off = _zone.GetUtcOffset(new DateTime(utcTicks, DateTimeKind.Utc)).Ticks;
-            _hour = q;
-            return _off;
+            long start = q * quantum;
+            long end = start + quantum - 1;
+            if (end > DateTime.MaxValue.Ticks) end = DateTime.MaxValue.Ticks;
+            long offStart = _zone.GetUtcOffset(new DateTime(start, DateTimeKind.Utc)).Ticks;
+            long offEnd = _zone.GetUtcOffset(new DateTime(end, DateTimeKind.Utc)).Ticks;
+            if (offStart == offEnd)
+            {
+                _hour = q;
+                _off = offStart;
+                return offStart;
+            }
+            _hour = long.MinValue;
+            return _zone.GetUtcOffset(new DateTime(utcTicks, DateTimeKind.Utc)).Ticks;
         }
 
         public long ToLocalTicks(long utcTicks) { return utcTicks + OffsetAt(utcTicks); }

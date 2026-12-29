@@ -107,7 +107,7 @@ namespace Cwl
                 case "time": if (p.StartsWith(@"\b\d{2}:", StringComparison.Ordinal)) { e.NeedsDigit = true; e.RequiredChar = ':'; } break;
                 case "requestId": if (p.Contains("req")) { e.RequiredLiteral = "req"; e.LiteralIgnoreCase = true; } break;
                 case "traceId": if (p.Contains("trace")) { e.RequiredLiteral = "trace"; e.LiteralIgnoreCase = true; } break;
-                case "xray": if (p.StartsWith(@"\b1-[0-9a-f]{8}-", StringComparison.Ordinal)) { e.RequiredLiteral = "1-"; e.NeedsDigit = true; } break;
+                case "xray": if (p.StartsWith(@"\b1-[0-9a-f]{8}-", StringComparison.Ordinal)) e.RequiredLiteral = "1-"; break;
                 case "spanId": if (p.Contains("span")) { e.RequiredLiteral = "span"; e.LiteralIgnoreCase = true; } break;
                 case "correlationId": if (p.Contains("correlation")) { e.RequiredLiteral = "correlation"; e.LiteralIgnoreCase = true; } break;
                 case "sessionId": if (p.Contains("session")) { e.RequiredLiteral = "session"; e.LiteralIgnoreCase = true; } break;

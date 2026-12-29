@@ -84,6 +84,8 @@ namespace Cwl
                 c = store.Index[a.FirstSeq].UtcTicks.CompareTo(store.Index[b.FirstSeq].UtcTicks);
                 return c != 0 ? c : string.CompareOrdinal(a.Value, b.Value);
             });
+            // グループ番号と識別子の番号を 1 つの int に詰める。識別子が 64 件を超えると、固定の 64 では隣のグループへ溢れる。
+            int stride = Math.Max(1, rules.Count);
             Dictionary<string, List<int>> wanted = new Dictionary<string, List<int>>(StringComparer.Ordinal);
             HashSet<int> covered = new HashSet<int>();
             foreach (string v in o.FocusIds)
@@ -147,7 +149,7 @@ namespace Cwl
                                 {
                                     if (!wanted.TryGetValue((pass == 0 ? i.ToString() : "*") + "\u0001" + ids[i], out gs)) continue;
                                     if (done == null) done = new HashSet<int>();
-                                    foreach (int g in gs) if (done.Add(g)) p.Hits.Add(new KeyValuePair<int, int>(g * 64 + i, seq));
+                                    foreach (int g in gs) if (done.Add(g)) p.Hits.Add(new KeyValuePair<int, int>(checked(g * stride + i), seq));
                                 }
                             }
                         }
@@ -165,8 +167,8 @@ namespace Cwl
                         }
                         foreach (KeyValuePair<int, int> h in p.Hits)
                         {
-                            CorrelationGroup g = r.Correlations[h.Key / 64];
-                            if (g.IdName.Length == 0) { g.IdType = rules[h.Key % 64].Id; g.IdName = rules[h.Key % 64].Name; }
+                            CorrelationGroup g = r.Correlations[h.Key / stride];
+                            if (g.IdName.Length == 0) { g.IdType = rules[h.Key % stride].Id; g.IdName = rules[h.Key % stride].Name; }
                             RecIndex ix = store.Index[h.Value];
                             g.Total++;
                             if (Levels.IsError((LogLevel)ix.Level)) g.Errors++;

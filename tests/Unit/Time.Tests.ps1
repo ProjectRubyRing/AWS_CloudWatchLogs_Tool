@@ -66,6 +66,18 @@ Describe '集計区間' {
             Assert-Equal $case[1] (($s.Buckets[0].End - $s.Buckets[0].Start) / [TimeSpan]::TicksPerHour)
         }
     }
+    It '夏時間の切り替えを挟む 15 分以内の時刻は、参照順にかかわらず現地時刻がずれない' {
+        $ny = New-Object Cwl.DisplayClock (Resolve-CwlTimeZone 'America/New_York')
+        $after = Get-Ticks '2026-11-01T06:01:00Z'
+        $before = Get-Ticks '2026-11-01T05:59:30Z'
+        Assert-Equal '2026-11-01 01:01:00' $ny.Format($after, 'yyyy-MM-dd HH:mm:ss')
+        Assert-Equal '2026-11-01 01:59:30' $ny.Format($before, 'yyyy-MM-dd HH:mm:ss')
+        $ny2 = New-Object Cwl.DisplayClock (Resolve-CwlTimeZone 'America/New_York')
+        Assert-Equal '2026-11-01 01:59:30' $ny2.Format($before, 'yyyy-MM-dd HH:mm:ss')
+        Assert-Equal '2026-11-01 01:01:00' $ny2.Format($after, 'yyyy-MM-dd HH:mm:ss')
+        Assert-Equal ([TimeSpan]::FromHours(-5).Ticks) $ny.OffsetAt($after)
+        Assert-Equal ([TimeSpan]::FromHours(-4).Ticks) $ny.OffsetAt($before)
+    }
     It '夏時間の切り替えをまたいでも区間が重複・逆行しない' {
         $ny = New-Object Cwl.DisplayClock (Resolve-CwlTimeZone 'America/New_York')
         foreach ($d in @('2026-03-07T00:00:00Z', '2026-03-10T00:00:00Z'), @('2026-10-31T00:00:00Z', '2026-11-03T00:00:00Z')) { foreach ($i in [TimeSpan]::TicksPerHour, ([TimeSpan]::TicksPerDay)) { $s = [Cwl.TimeSeriesAnalyzer]::Create((Get-Ticks $d[0]), (Get-Ticks $d[1]), $i, 200, 10000, $ny); for ($k = 1; $k -lt $s.Buckets.Count; $k++) { Assert-Equal $s.Buckets[$k - 1].End $s.Buckets[$k].Start; Assert-True ($s.Buckets[$k].End -gt $s.Buckets[$k].Start) } } }

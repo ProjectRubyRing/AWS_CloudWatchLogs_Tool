@@ -44,8 +44,16 @@ namespace Cwl
             return sb.ToString();
         }
 
-        /// <summary>Excel が数式として解釈する文字で始まるか。</summary>
-        public static bool IsRisky(string s) { return s.Length > 0 && (s[0] == '=' || s[0] == '+' || s[0] == '-' || s[0] == '@' || s[0] == '\''); }
+        /// <summary>Excel が数式として解釈する文字で始まるか。先頭の空白・タブ・改行は読み飛ばす (CSV を開くとき Excel がそれらを除いて数式にする)。</summary>
+        public static bool IsRisky(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            int i = 0;
+            while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+            if (i >= s.Length) return false;
+            char c = s[i];
+            return c == '=' || c == '+' || c == '-' || c == '@' || c == '\'';
+        }
 
         /// <summary>
         /// Value2 に渡す文字列。先頭の「'」は Excel が接頭辞として扱い、セルの値には含まれない。
