@@ -21,7 +21,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 if ($env:CWL_TEST_UTF8) { [Console]::OutputEncoding = [Text.Encoding]::UTF8 }
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-Import-Module (Join-Path $root 'src\ConfigManager.psm1')
+Import-Module (Join-Path $root 'src\CwlAnalysis.psm1')
 Add-Type -Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'Tools\LogGenerator.cs')
 $counts = @($Records | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | ForEach-Object { [int]$_ })
 if (-not $counts.Count -or @($counts | Where-Object { $_ -le 0 }).Count) { throw 'Records には 1 以上の件数を指定してください。' }

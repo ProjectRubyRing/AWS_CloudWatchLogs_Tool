@@ -2,7 +2,6 @@
 Set-StrictMode -Version 2.0
 Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestHelpers.psm1'); Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestFramework.psm1'); Import-Module (Join-Path $PSScriptRoot 'ExcelHelpers.psm1')
 if (-not (Test-ExcelInstalled)) { Describe 'Excel 出力 (全シート)' { It 'Excel でブックを作成して検証する' { Skip-Test 'Excel がインストールされていません' } }; Complete-Tests }
-Import-Module (Join-Path (Get-RepoRoot) 'src\ExcelExporter.psm1')
 Import-LogGenerator
 $dir = New-TestDirectory; $n = "`n"
 $gen = [CwlTest.LogGenerator]::Write((Join-Path $dir '試験1.csv'), 1500, (New-Object DateTime 2026, 12, 26, 1, 0, 0), 3600, 11, $true, 'insights', $true, 1.0)
@@ -52,7 +51,7 @@ Describe 'Excel 出力 (全シート)' {
         $h = @(Get-TableRows $book.Sheets['14_ファイル情報'] @('ファイル名', 'SHA-256', '総レコード')); for ($k = 0; $k -lt $h.Count; $k++) { $file = $load.Store.Files[$k]; Assert-Equal (Get-FileHash -LiteralPath $file.Path -Algorithm SHA256).Hash.ToLowerInvariant() $h[$k]['SHA-256']; Assert-Equal ([double]($file.ValidRecords + $file.ErrorRecords)) $h[$k]['総レコード'] }
     }
     It '性能の統計値と時間帯別の表が一致し、行ごとに値が異なる (2 次元配列の平坦化の回帰)' {
-        Import-Module (Join-Path (Get-RepoRoot) 'src\Findings.psm1'); $m = (Get-CwlFindings $session).MainMetric; $r = @(Get-TableRows $book.Sheets['11_性能分析'] @('指標', 'P95', '標準偏差') | Where-Object { $_['指標'] -eq $m.Rule.Name })[0]
+        $m = (Get-CwlFindings $session).MainMetric; $r = @(Get-TableRows $book.Sheets['11_性能分析'] @('指標', 'P95', '標準偏差') | Where-Object { $_['指標'] -eq $m.Rule.Name })[0]
         foreach ($p in @('最小', $m.All.Min), @('平均', $m.All.Mean), @('中央値', $m.All.Median), @('P90', $m.All.P90), @('P95', $m.All.P95), @('P99', $m.All.P99), @('最大', $m.All.Max), @('標準偏差', $m.All.StdDev)) { Assert-Close $p[1] $r[$p[0]] 1e-6 }
         $b = @(Get-TableRows $book.Sheets['11_性能分析'] @('区間の開始', 'P95', '最大')); Assert-Equal $m.Buckets.Count $b.Count; Assert-Equal $m.Buckets.Count @($b | ForEach-Object { $_['区間の開始'] } | Select-Object -Unique).Count; Assert-True ($b[0]['区間の開始'] -is [double]) '日時は数値で保存すること'; for ($k = 0; $k -lt $b.Count; $k++) { Assert-Equal ([double]$m.Buckets[$k].Count) $b[$k]['件数']; Assert-Close $m.Buckets[$k].P95 $b[$k]['P95'] 1e-6 }
     }

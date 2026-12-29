@@ -2,8 +2,7 @@
 Set-StrictMode -Version 2.0
 $root = Split-Path -Parent $PSScriptRoot
 # テストのスクリプトから製品の関数を直接呼び出せるように、グローバルに読み込む。
-Import-Module (Join-Path $root 'src\ConfigManager.psm1') -Global
-Import-Module (Join-Path $root 'src\AnalysisSession.psm1') -Global
+Import-Module (Join-Path $root 'src\CwlAnalysis.psm1') -Global
 Import-Module (Join-Path $PSScriptRoot 'TestFramework.psm1') -Global
 if ($env:CWL_TEST_UTF8) { [Console]::OutputEncoding = [Text.Encoding]::UTF8 }
 

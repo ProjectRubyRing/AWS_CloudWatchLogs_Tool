@@ -2,11 +2,7 @@
 # 読み込み・検索・分析・Excel 出力は、STA の専用 Runspace (ワーカー) で実行し、画面はタイマーで進捗と完了を確認する。
 # ワーカーの実行中は条件の変更と新しい処理の開始を受け付けないため、分析結果を同時に書き換えることはない。
 Set-StrictMode -Version 2.0
-Import-Module (Join-Path $PSScriptRoot 'ConfigManager.psm1')
-Import-Module (Join-Path $PSScriptRoot 'AnalysisSession.psm1')
-Import-Module (Join-Path $PSScriptRoot 'EvidenceManager.psm1')
-Import-Module (Join-Path $PSScriptRoot 'Findings.psm1')
-Import-Module (Join-Path $PSScriptRoot 'Cli.psm1')
+Import-Module (Join-Path $PSScriptRoot 'CwlAnalysis.psm1')
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 $script:ui = $null
@@ -52,9 +48,9 @@ function New-UiTable {
     return $t
 }
 
-function Set-UiScrollRange {
-    <# 画面が低い場合や表示倍率が高い場合にも、すべての項目に到達できるようにする。必要な高さに足りなければスクロールバーが現れる。 #>
-    param([Windows.Forms.TableLayoutPanel]$Panel, [int]$Width)
+function Get-UiTableHeight {
+    <# 縦に並べた部品をすべて表示するために必要な高さ。残りの高さを使う行 (Percent) は、少なくとも MinFill とする。 #>
+    param([Windows.Forms.TableLayoutPanel]$Panel, [int]$Width, [int]$MinFill)
     $h = $Panel.Padding.Vertical
     for ($i = 0; $i -lt $Panel.RowStyles.Count; $i++) {
         $c = $Panel.GetControlFromPosition(0, $i)
@@ -62,10 +58,16 @@ function Set-UiScrollRange {
         $style = $Panel.RowStyles[$i]
         if ($style.SizeType -eq 'AutoSize') { $h += $c.GetPreferredSize((New-Object Drawing.Size $Width, 0)).Height + $c.Margin.Vertical }
         elseif ($style.SizeType -eq 'Absolute') { $h += [int]$style.Height }
-        else { $h += [Math]::Max((Get-UiScaled 110), $c.MinimumSize.Height + $c.Margin.Vertical) }
+        else { $h += [Math]::Max((Get-UiScaled $MinFill), $c.MinimumSize.Height + $c.Margin.Vertical) }
     }
+    return $h
+}
+
+function Set-UiScrollRange {
+    <# 画面が低い場合や表示倍率が高い場合にも、すべての項目に到達できるようにする。必要な高さに足りなければスクロールバーが現れる。 #>
+    param([Windows.Forms.TableLayoutPanel]$Panel, [int]$Width)
     $Panel.AutoScroll = $true
-    $Panel.AutoScrollMinSize = New-Object Drawing.Size 0, $h
+    $Panel.AutoScrollMinSize = New-Object Drawing.Size 0, (Get-UiTableHeight $Panel $Width 110)
 }
 
 function New-UiFlow { param([object[]]$Children, [string]$Dock = 'Top') $p = New-Ui FlowLayoutPanel @{ AutoSize = $true; AutoSizeMode = 'GrowAndShrink'; WrapContents = $true; Dock = $Dock; Margin = '0,0,0,0' } $Children; return $p }
@@ -114,7 +116,7 @@ function Initialize-UiWorker {
     $rs.ApartmentState = 'STA'; $rs.ThreadOptions = 'ReuseThread'
     $rs.Open()
     $script:ui.Worker = $rs
-    [void](Start-UiJob '準備' 'param($Dir) Set-StrictMode -Version 2.0; $ErrorActionPreference = "Stop"; foreach ($m in "ConfigManager", "AnalysisSession", "EvidenceManager", "Findings", "ExcelExporter") { Import-Module (Join-Path $Dir "$m.psm1") }' @{ Dir = $PSScriptRoot } { } -Silent)
+    [void](Start-UiJob '準備' 'param($Dir) Set-StrictMode -Version 2.0; $ErrorActionPreference = "Stop"; Import-Module (Join-Path $Dir "CwlAnalysis.psm1")' @{ Dir = $PSScriptRoot } { } -Silent)
 }
 
 function Start-UiJob {
@@ -546,13 +548,21 @@ function Update-UiSummary {
         $v = @{ total = (Format-CwlCount $s.Load.TotalRecords); valid = (Format-CwlCount $s.Load.ValidRecords); bad = (Format-CwlCount $s.Load.ErrorRecords); matched = (Format-CwlCount $f.Matched); unmatched = (Format-CwlCount $f.Unmatched); out = (Format-CwlCount ($f.OutOfRange + $f.NoTimestamp)); excluded = (Format-CwlCount $f.Excluded); dup = (Format-CwlCount $f.Duplicate); shown = (Format-CwlCount $f.Displayed); rate = (Format-CwlPercent $f.MatchRate)
             error = $(if ($a) { Format-CwlCount $a.Error } else { '-' }); time = ('{0:0.0}秒' -f ($s.LoadSeconds + $s.FilterSeconds + $s.AnalyzeSeconds)) }
     }
+    $u.Arranging = $true   # 配置は、すべての件数を書き換えた後に 1 回だけ見直す
     foreach ($k in $u.Kpi.Keys) { $u.Kpi[$k].Text = if ($v.ContainsKey($k)) { $v[$k] } else { '-' }; $u.Tip.SetToolTip($u.Kpi[$k], "$($u.Kpi[$k].Text)`r`n$($u.KpiNotes[$k])") }
+    $u.Arranging = $false
+    Update-UiResultLayout
 }
 
 function Set-UiKpiLayout {
     <# 件数サマリーの列数を、幅に合わせて変える。数値が途中で切れると誤読につながるため、狭い場合は行を増やす。 #>
+    param([int]$Width)
     $u = $script:ui; $p = $u.KpiPanel
-    $cols = if ($p.Width -ge (Get-UiScaled 1000)) { 6 } elseif ($p.Width -ge (Get-UiScaled 665)) { 4 } else { 3 }
+    $cols = if ($Width -ge (Get-UiScaled 1000)) { 6 } elseif ($Width -ge (Get-UiScaled 665)) { 4 } else { 3 }
+    # 画面が狭く表示倍率が高い場合は、3 列でも項目名と件数が並ばないことがある。今の文字の幅を測り、すべて収まる列数まで減らす。
+    $need = 0
+    foreach ($c in $u.KpiCells) { $l = $c.Controls[0]; $v = $c.Controls[1]; $need = [Math]::Max($need, $c.Margin.Horizontal + $l.PreferredSize.Width + $l.Margin.Horizontal + [Windows.Forms.TextRenderer]::MeasureText($v.Text, $v.Font).Width) }
+    while ($cols -gt 1 -and [Math]::Floor(($Width - $p.Padding.Horizontal) / $cols) -lt $need) { $cols = if ($cols -eq 6) { 4 } else { $cols - 1 } }
     if ($p.ColumnCount -eq $cols) { return }
     $rows = [int](12 / $cols)
     $p.SuspendLayout()
@@ -563,6 +573,25 @@ function Set-UiKpiLayout {
     for ($i = 0; $i -lt $u.KpiCells.Count; $i++) { $p.SetCellPosition($u.KpiCells[$i], (New-Object Windows.Forms.TableLayoutPanelCellPosition ($i % $cols), ([int][Math]::Floor($i / $cols)))) }
     $p.ResumeLayout($true)
     $u.ResultTop.RowStyles[0].Height = Get-UiScaled (6 + 26 * $rows)
+}
+
+function Update-UiResultLayout {
+    <# 右上の件数サマリー・表示の切り替え・一覧を、今の幅と高さに合わせる。高さが足りなければスクロールバーを出し、一覧が隠れないようにする。 #>
+    $u = $script:ui; $view = $u.ResultView
+    if ($u.Arranging -or -not $u.ViewBoxWidth) { return }   # スクロールバーの表示で幅が変わると、もう一度呼び出される
+    $u.Arranging = $true
+    try {
+        foreach ($width in $view.Width, ($view.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth)) {
+            # 2 回目は、スクロールバーの分だけ狭くして計算し直す。
+            Set-UiKpiLayout $width
+            $u.ViewBox.Width = [Math]::Max([int]1, [Math]::Min($u.ViewBoxWidth, $width - $u.ViewBox.Margin.Horizontal))
+            $height = Get-UiTableHeight $u.ResultTop $width 60   # 一覧は、見出しと 1 行と横スクロールバーが見える高さを確保する
+            if ($height -le $view.Height) { $height = $view.Height; break }
+        }
+        $u.ResultTop.Size = New-Object Drawing.Size ([Math]::Max([int]1, $width)), $height
+        $view.PerformLayout()   # 大きさが前と同じでも、スクロールバーの要否を判定し直す
+    }
+    finally { $u.Arranging = $false }
 }
 
 function Update-UiView {
@@ -580,6 +609,7 @@ function Set-UiGrid {
     $u.Grid.Bind($u.Session.Load, $u.Session.Filter, $View, $u.Session.DisplayZone)
     $u.CountLabel.Text = "$(Format-CwlCount $View.Length) 件"
     if ($Note) { $u.RelatedLabel.Text = $Note; $u.BackButton.Visible = $true }
+    Update-UiResultLayout
     if ($View.Length -gt 0) {
         $at = if ($SelectSeq -ge 0) { [Math]::Max([int]0, [Array]::IndexOf($View, $SelectSeq)) } else { 0 }
         $first = @($u.Grid.Columns | Where-Object { $_.Visible } | Sort-Object DisplayIndex)[0]
@@ -897,6 +927,7 @@ function New-UiResultPanel {
         [void]$cell.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle 'AutoSize')); [void]$cell.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle 'Percent', 100)); [void]$cell.RowStyles.Add((New-Object Windows.Forms.RowStyle 'Percent', 100))
         $l = New-Ui Label @{ Text = $p[1]; AutoSize = $true; Anchor = 'Left'; ForeColor = [Cwl.MonoTheme]::Muted; Font = $u.SmallFont; Margin = '0,0,2,0' }
         $v = New-Ui Label @{ Text = '-'; Dock = 'Fill'; TextAlign = 'MiddleRight'; Font = $u.KpiFont; Margin = '0,0,0,0'; AutoEllipsis = $true }
+        $v.Add_TextChanged({ Update-UiResultLayout })
         $u.Tip.SetToolTip($l, $p[2]); $u.KpiNotes[$p[0]] = $p[2]; $u.KpiCells.Add($cell)
         $cell.Controls.Add($l, 0, 0); $cell.Controls.Add($v, 1, 0); $u.Kpi[$p[0]] = $v; $kpi.Controls.Add($cell, 0, $i); $i++
     }
@@ -952,10 +983,11 @@ function New-UiResultPanel {
     $tabs = New-Object Cwl.MonoTabControl; $tabs.Dock = 'Fill'; $u.DetailTabs = $tabs
     foreach ($p in @('ログ全文', $u.DetailBox), @('属性', $u.AttrGrid), @('分析結果の要点', $u.FindingBox), @('エラーの種類別ランキング', $u.ErrorGrid)) { $page = New-Object Windows.Forms.TabPage $p[0]; $page.BackColor = 'White'; $page.Padding = '4,4,4,4'; $page.Controls.Add($p[1]); [void]$tabs.TabPages.Add($page) }
     $top = New-UiTable @(@('Absolute', 58), @('AutoSize', 0), @('Percent', 100)) @($kpi, $bar, $grid) '0,0,0,0'
-    $u.ResultTop = $top
-    $kpi.Add_Resize({ Set-UiKpiLayout })
+    $top.Dock = 'None'; $u.ResultTop = $top
+    $view = New-Ui Panel @{ Dock = 'Fill'; AutoScroll = $true } @($top); $u.ResultView = $view   # 大きさは Update-UiResultLayout で決める
+    $view.Add_Resize({ Update-UiResultLayout })
     $split = New-Ui SplitContainer @{ Dock = 'Fill'; Orientation = 'Horizontal'; SplitterWidth = 6; BackColor = [Cwl.MonoTheme]::Sub }
-    $split.Panel1.BackColor = 'White'; $split.Panel2.BackColor = 'White'; $split.Panel1.Controls.Add($top); $split.Panel2.Controls.Add($tabs)
+    $split.Panel1.BackColor = 'White'; $split.Panel2.BackColor = 'White'; $split.Panel1.Controls.Add($view); $split.Panel2.Controls.Add($tabs)
     $u.ResultSplit = $split
     return $split
 }
@@ -992,6 +1024,7 @@ function New-UiForm {
     $root = New-UiTable @(@('AutoSize', 0), @('Percent', 100), @('Absolute', 108)) @($bar, $main, $status) '0,0,0,0'
     # 文字の大きさは OS の表示倍率に自動で追従する。固定の幅・高さ・余白も同じ倍率にそろえる。
     $root.Scale((New-Object Drawing.SizeF ([single]$u.Scale), ([single]$u.Scale)))
+    $u.ViewBoxWidth = $u.ViewBox.Width
     $form.Controls.Add($root)
     $u.LockControls = @($u.RunButton, $u.ExportButton, $u.CsvButton, $u.OpenButton, $u.SaveButton, $tabs, $u.ViewBox)
 
@@ -1038,7 +1071,7 @@ function Show-CwlGui {
         Config = $Config; OutputPath = $OutputPath; Scale = $scale; TestScale = $TestScale; Files = (New-Object 'System.Collections.Generic.List[object]'); Session = $null; Pending = $null; PendingZone = ''; LoadedZone = ''; Job = $null; Worker = $null; Progress = (New-Object Cwl.ProgressState); NeedLoad = $true; Updating = $false
         HiddenStreams = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)); Tip = (New-Object Windows.Forms.ToolTip); LastError = $null; LastFiles = @(); TestMode = ($null -ne $TestScript); Messages = (New-Object 'System.Collections.Generic.List[string]')
         Font = (New-Object Drawing.Font 'Meiryo UI', (9 * $TestScale)); BoldFont = (New-Object Drawing.Font 'Meiryo UI', (9 * $TestScale), ([Drawing.FontStyle]::Bold)); SmallFont = (New-Object Drawing.Font 'Meiryo UI', (8 * $TestScale)); KpiFont = (New-Object Drawing.Font 'Meiryo UI', (11 * $TestScale), ([Drawing.FontStyle]::Bold)); MonoFont = (New-Object Drawing.Font 'Meiryo UI', (9.5 * $TestScale))
-        LogBox = $null; Log = (New-CwlRunLog -Directory $LogDirectory -KeepDays ([int]$Config.logging.keepDays)); SortColumn = -1; SortDescending = $false; RelatedSeq = -1; RelatedText = ''
+        ViewBoxWidth = 0; Arranging = $false; LogBox = $null; Log = (New-CwlRunLog -Directory $LogDirectory -KeepDays ([int]$Config.logging.keepDays)); SortColumn = -1; SortDescending = $false; RelatedSeq = -1; RelatedText = ''
     }
     $u = $script:ui
     $u.Log.Masker = New-CwlMasker $Config
@@ -1056,6 +1089,7 @@ function Show-CwlGui {
             $u.Form.Size = $size
             if (-not $u.TestMode) { $u.Form.Location = New-Object Drawing.Point ($area.X + ($area.Width - $size.Width) / 2), ($area.Y + ($area.Height - $size.Height) / 2) }
             $u.MainSplit.SplitterDistance = Get-UiScaled 480; $u.ResultSplit.SplitterDistance = [int]($u.ResultSplit.Height * 0.62)
+            Update-UiResultLayout
             foreach ($p in $u.Tabs.TabPages) { Set-UiScrollRange $p.Controls[0] ($u.Tabs.DisplayRectangle.Width - (Get-UiScaled 12)) }
             Write-UiConfig $u.Config
             Add-UiLog "起動しました (バージョン $(Get-CwlVersion))。入力した CSV ファイルは変更しません。"

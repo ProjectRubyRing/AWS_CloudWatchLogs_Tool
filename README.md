@@ -191,8 +191,12 @@ fields @timestamp, @message, @logStream, @log
 ├─ Start.bat / Start-CLI.bat   起動用
 ├─ Main.ps1                    起動スクリプト
 ├─ config/                     設定
-├─ src/                        画面・CLI・Excel 出力 (PowerShell)
+├─ src/
+│  ├─ CwlAnalysis.psm1         設定・分析の流れ・Excel 出力・CLI (PowerShell)
+│  ├─ Gui.psm1                 画面 (PowerShell)
 │  └─ Core/                    分析エンジン (C#。起動時にコンパイル)
+│     ├─ CwlCore.cs            本体
+│     └─ CwlCoreGui.cs         画面とフォントの部品
 ├─ samples/                    架空のログと Excel の出力例
 ├─ tests/                      テスト、測定、サンプルの生成
 ├─ docs/                       文書

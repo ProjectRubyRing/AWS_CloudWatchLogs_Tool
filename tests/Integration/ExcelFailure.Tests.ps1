@@ -2,7 +2,6 @@
 Set-StrictMode -Version 2.0
 Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestHelpers.psm1'); Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestFramework.psm1'); Import-Module (Join-Path $PSScriptRoot 'ExcelHelpers.psm1')
 if (-not (Test-ExcelInstalled)) { Describe 'Excel 出力 (保存の失敗)' { It '保存の失敗・キャンセル' { Skip-Test 'Excel がインストールされていません' } }; Complete-Tests }
-Import-Module (Join-Path (Get-RepoRoot) 'src\ExcelExporter.psm1')
 $dir = New-TestDirectory; $n = "`n"
 $csv = Write-TestFile (Join-Path $dir 'many.csv') ("@timestamp,@message${n}" + ((0..49 | ForEach-Object { '2026-12-26 01:{0:00}:{1:00}.000,INFO message {2}' -f [Math]::Floor($_ / 60), ($_ % 60), $_ }) -join $n))
 $omit = @{}; foreach ($k in 'cover', 'summary', 'conditions', 'matched', 'excluded', 'timeseries', 'levels', 'errors', 'streams', 'tasks', 'performance', 'correlation', 'anomaly', 'files', 'issues', 'guide') { $omit[$k] = 'omit' }

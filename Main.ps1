@@ -77,10 +77,9 @@ function Show-CwlStartError {
 }
 
 try {
-    Import-Module (Join-Path $root 'src\CwlCore.psm1') -DisableNameChecking
+    Import-Module (Join-Path $root 'src\CwlAnalysis.psm1') -DisableNameChecking
     $problems = Test-CwlPlatform
     if ($problems.Count -gt 0) { Show-CwlStartError ($problems -join "`r`n"); exit 6 }
-    Import-Module (Join-Path $root 'src\ConfigManager.psm1') -DisableNameChecking
 }
 catch {
     Show-CwlStartError "起動に失敗しました。`r`n$($_.Exception.Message)"
@@ -96,7 +95,6 @@ if ($Mode -eq 'CLI' -or $CheckExcel) {
 if ($CheckExcel) {
     if ($NoExcel) { [Console]::Error.WriteLine('-CheckExcel と -NoExcel は同時に指定できません。'); exit 2 }
     try {
-        Import-Module (Join-Path $root 'src\ExcelDesigner.psm1') -DisableNameChecking
         Test-CwlExcelStartup -Quiet:$Quiet
         exit 0
     }
@@ -163,7 +161,6 @@ catch {
 if (-not $InputPath) { $InputPath = [string[]]@($config.input.paths | Where-Object { $_ }) }
 
 if ($Mode -eq 'CLI') {
-    Import-Module (Join-Path $root 'src\Cli.psm1') -DisableNameChecking
     if (-not $InputPath) { $InputPath = @(Join-Path $root 'input') }
     $code = Invoke-CwlCli -Config $config -InputPath $InputPath -OutputPath $OutputPath -LogDirectory $logs -ConfigWarnings $warnings.ToArray() -Quiet:$Quiet
     exit ([int]$code)
