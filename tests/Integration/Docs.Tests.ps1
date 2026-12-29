@@ -2,7 +2,6 @@
 Set-StrictMode -Version 2.0
 Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestHelpers.psm1'); Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestFramework.psm1')
 $root = Get-RepoRoot; $dir = New-TestDirectory; $tool = Join-Path $dir 'tool'; Copy-TestTool $tool -Samples
-Import-Module (Join-Path $root 'src\Cli.psm1')
 $docs = @(Get-Item -LiteralPath (Join-Path $root 'README.md'), (Join-Path $root 'CHANGELOG.md')) + @(Get-ChildItem -LiteralPath (Join-Path $root 'docs') -Filter '*.md')
 $text = @{}; foreach ($d in $docs) { $text[$d.Name] = [IO.File]::ReadAllText($d.FullName) }
 

@@ -2,7 +2,6 @@
 Set-StrictMode -Version 2.0
 Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestHelpers.psm1'); Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestFramework.psm1'); Import-Module (Join-Path $PSScriptRoot 'ExcelHelpers.psm1')
 if (-not (Test-ExcelInstalled)) { Describe 'Excel 出力 (マスキング)' { It 'マスキングした資料に原文が残らない' { Skip-Test 'Excel がインストールされていません' } }; Complete-Tests }
-Import-Module (Join-Path (Get-RepoRoot) 'src\Cli.psm1')
 $dir = New-TestDirectory; $n = "`n"
 $secrets = '192.0.2.77', 'taro.yamada@example.co.jp', 'dG9wc2VjcmV0dG9rZW4', 'A1B2C3D4E5F6SESSION', 'AKIAIOSFODNN7EXAMPLE', 'Sup3rS3cret!', 'EMP-778899', '2001:db8:85a3::7334'
 $msg = @("ERROR login failed for $($secrets[1]) from $($secrets[0])", "ERROR java.lang.IllegalStateException: token $($secrets[0])${n}`tat a.B.c(B.java:1)${n}Caused by: java.io.IOException: Authorization: Bearer $($secrets[2])", "WARN JSESSIONID=$($secrets[3]) expired", "ERROR key $($secrets[4]) password=$($secrets[5])", "INFO user $($secrets[6]) traceId=1-5759e988-bd862e3fe1be46a994272793 $($secrets[7])", "=ERROR $($secrets[0])")

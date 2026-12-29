@@ -60,16 +60,27 @@ Start.bat / Start-CLI.bat      PowerShell 5.1 を STA で起動し、終了コ�
         │
      Main.ps1                  環境の確認、引数 → 設定への変換
      ┌──┴──────────┐
- Gui.psm1        Cli.psm1       画面 / 無人実行
+ Gui             Cli            画面 / 無人実行
      └──┬──────────┘
- AnalysisSession.psm1           読み込み → 検索 → 分析。GUI と CLI で共通
-        │        ├─ ConfigManager.psm1    設定の読み込み・検証・変換
-        │        ├─ EvidenceManager.psm1  実行ログ、実行記録、条件の表記
-        │        ├─ Findings.psm1         観測事項の文章
-        │        └─ ExcelExporter.psm1 ─ ExcelDesigner.psm1   シートの内容 / 見た目と COM
+ AnalysisSession                読み込み → 検索 → 分析。GUI と CLI で共通
+        │        ├─ ConfigManager    設定の読み込み・検証・変換
+        │        ├─ EvidenceManager  実行ログ、実行記録、条件の表記
+        │        ├─ Findings         観測事項の文章
+        │        └─ ExcelExporter ─ ExcelDesigner   シートの内容 / 見た目と COM
         ▼
- src/Core/*.cs                  分析エンジン (起動時にコンパイル)
+ CwlCore.cs / CwlCoreGui.cs     分析エンジン (起動時にコンパイル)
 ```
+
+`src` のソースは次の 4 ファイルにまとめている。ファイルの中は、上の図と次の表に示す処理のまとまりごとに `#region` で区切っている。
+
+| ファイル | 内容 | 分けている理由 |
+|---|---|---|
+| `src/CwlAnalysis.psm1` | 画面以外の PowerShell の処理すべて (CwlCore、ConfigManager、AnalysisSession、EvidenceManager、Findings、ExcelDesigner、ExcelExporter、Cli) | CLI と、画面のワーカーから使う。Windows Forms の画面には依存しない |
+| `src/Gui.psm1` | 画面 | 画面を使うときにだけ読み込む |
+| `src/Core/CwlCore.cs` | 分析エンジンの本体 | PowerShell 7 での互換性確認でも読み込む |
+| `src/Core/CwlCoreGui.cs` | System.Drawing と Windows Forms を使う部品 (FontMetrics、LogGridView) | PowerShell 7 では読み込まない |
+
+`CwlAnalysis.psm1` は読み込み時に分析エンジンをコンパイルする。Windows API の定義 (`CwlNative`) は、Excel を使うときにだけコンパイルする。
 
 ### PowerShell と C# の分担
 
@@ -82,18 +93,18 @@ Start.bat / Start-CLI.bat      PowerShell 5.1 を STA で起動し、終了コ�
 
 ### 推奨構成との対応
 
-仕様で推奨されたモジュールの責務を、次のファイルで実装している。ファイルの数ではなく、責務の分離を優先した。
+仕様で推奨されたモジュールの責務を、次の処理のまとまり (`#region`) で実装している。
 
 | 推奨 | 実装 |
 |---|---|
-| CsvReader / CsvFormatDetector / TimestampParser | `src/Core/CsvReader.cs` `CsvFormatDetector.cs` `TimestampParser.cs` `Loader.cs` |
-| JsonLogParser / LogNormalizer | `src/Core/JsonLogParser.cs` `LogNormalizer.cs` `RecordEnricher.cs` |
-| SearchEngine / FilterEngine | `src/Core/SearchEngine.cs` `FilterEngine.cs` `Rules.cs` |
-| AnalysisEngine / ErrorAnalyzer / TimeSeriesAnalyzer | `src/Core/AnalysisEngine.cs` `ExceptionAnalyzer.cs` `TimeSeriesAnalyzer.cs` |
-| PerformanceAnalyzer / CorrelationAnalyzer / AnomalyDetector | `src/Core/PerformanceAnalyzer.cs` `CorrelationAnalyzer.cs` `AnomalyDetector.cs` `Statistics.cs` |
-| ExcelExporter / ExcelDesigner | `src/ExcelExporter.psm1` `ExcelDesigner.psm1`、`src/Core/SheetData.cs` `AnalysisTables.cs` `ExcelCom.cs` `FontMetrics.cs` |
-| SecurityManager / EvidenceManager / ConfigManager | `src/Core/SecurityManager.cs`、`src/EvidenceManager.psm1` `ConfigManager.psm1` |
-| GUI / CLI | `src/Gui.psm1`、`src/Core/LogGridView.cs`、`src/Cli.psm1` |
+| CsvReader / CsvFormatDetector / TimestampParser | `CwlCore.cs` の CsvReader、CsvFormatDetector、TimestampParser、Loader |
+| JsonLogParser / LogNormalizer | `CwlCore.cs` の JsonLogParser、LogNormalizer、RecordEnricher |
+| SearchEngine / FilterEngine | `CwlCore.cs` の SearchEngine、FilterEngine、Rules |
+| AnalysisEngine / ErrorAnalyzer / TimeSeriesAnalyzer | `CwlCore.cs` の AnalysisEngine、ExceptionAnalyzer、TimeSeriesAnalyzer |
+| PerformanceAnalyzer / CorrelationAnalyzer / AnomalyDetector | `CwlCore.cs` の PerformanceAnalyzer、CorrelationAnalyzer、AnomalyDetector、Statistics |
+| ExcelExporter / ExcelDesigner | `CwlAnalysis.psm1` の ExcelExporter、ExcelDesigner、`CwlCore.cs` の SheetData、AnalysisTables、ExcelCom、`CwlCoreGui.cs` の FontMetrics |
+| SecurityManager / EvidenceManager / ConfigManager | `CwlCore.cs` の SecurityManager、`CwlAnalysis.psm1` の EvidenceManager、ConfigManager |
+| GUI / CLI | `Gui.psm1`、`CwlCoreGui.cs` の LogGridView、`CwlAnalysis.psm1` の Cli |
 
 ## 4. 処理の流れ
 
@@ -198,14 +209,14 @@ Start.bat / Start-CLI.bat      PowerShell 5.1 を STA で起動し、終了コ�
 | 脅威 | 対策 | 実装 |
 |---|---|---|
 | ログの外部送信 | 通信を行う機能を使わない。テストでソースを検査する | 全体 |
-| 数式インジェクション | `=` `+` `-` `@` `'` で始まる値を、必ず文字列として書き込む (Excel・CSV) | `SheetData.cs` |
-| 正規表現による停止 | すべての照合に制限時間を設ける | `SearchEngine.cs` `FilterEngine.cs` |
-| 入力の改変 | 読み取り専用で開く。前後のハッシュが同じことをテストで確認する | `CsvReader.cs` |
-| 意図しない上書き | CSV・実行記録・Excel は同じ出力先の一時ファイルに書き込み、完了後に正式名に変更する。分割したブックも含め、Excel の上書きは明示した場合だけ行う | `SheetData.cs` `EvidenceManager.psm1` `ExcelExporter.psm1` |
-| 一時ファイルからの漏えい | 利用者の一時フォルダーに置き、閉じると OS が削除する (`DeleteOnClose`)。異常終了で残ったものは次回の起動時に削除する | `LogStore.cs` |
-| 実行ログからの漏えい | ログ本文を書かない。マスキングが有効なら実行ログにも適用する | `EvidenceManager.psm1` |
-| 提出資料からの漏えい | 出力するすべての文字列に適用する。項目名と値が別の列にある場合は項目名から判断する。検索条件に指定した値が機密に当たるかは、実際のログで確かめる。照合が終わらない場合は全体を伏せる | `SecurityManager.cs` |
-| 利用者名・保存先の埋め込み | Excel が自動で書き込む Office の利用者名と保存先のフォルダーを、保存したファイルから取り除く | `ExcelExporter.psm1` |
+| 数式インジェクション | `=` `+` `-` `@` `'` で始まる値を、必ず文字列として書き込む (Excel・CSV) | SheetData |
+| 正規表現による停止 | すべての照合に制限時間を設ける | SearchEngine、FilterEngine |
+| 入力の改変 | 読み取り専用で開く。前後のハッシュが同じことをテストで確認する | CsvReader |
+| 意図しない上書き | CSV・実行記録・Excel は同じ出力先の一時ファイルに書き込み、完了後に正式名に変更する。分割したブックも含め、Excel の上書きは明示した場合だけ行う | SheetData、EvidenceManager、ExcelExporter |
+| 一時ファイルからの漏えい | 利用者の一時フォルダーに置き、閉じると OS が削除する (`DeleteOnClose`)。異常終了で残ったものは次回の起動時に削除する | LogStore |
+| 実行ログからの漏えい | ログ本文を書かない。マスキングが有効なら実行ログにも適用する | EvidenceManager |
+| 提出資料からの漏えい | 出力するすべての文字列に適用する。項目名と値が別の列にある場合は項目名から判断する。検索条件に指定した値が機密に当たるかは、実際のログで確かめる。照合が終わらない場合は全体を伏せる | SecurityManager |
+| 利用者名・保存先の埋め込み | Excel が自動で書き込む Office の利用者名と保存先のフォルダーを、保存したファイルから取り除く | ExcelExporter |
 | 実行ポリシーの回避 | プロセスに限り `RemoteSigned` を指定する。`Bypass` は使わない。グループポリシーが優先される | `Start.bat` |
 
 マスキングは出力だけに適用する。氏名のように形から判断できない情報は対象外であり、完全な匿名化を保証しない。

@@ -188,8 +188,6 @@ Describe '相関と異常の候補' {
     }
 }
 Describe '分析結果の説明と時間帯別の集計' {
-    Import-Module (Join-Path (Get-RepoRoot) 'src\Findings.psm1')
-    Import-Module (Join-Path (Get-RepoRoot) 'src\EvidenceManager.psm1')
     It 'ごく小さい割合をゼロや全件と区別する' {
         Assert-Equal '0.0%' (Format-CwlPercent 0)
         Assert-Equal '0.1% 未満' (Format-CwlPercent 0.00001)

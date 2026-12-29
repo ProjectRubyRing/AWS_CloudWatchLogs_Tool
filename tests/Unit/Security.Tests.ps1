@@ -20,7 +20,6 @@ Describe 'マスキング' {
         $p = Write-TestFile (Join-Path $dir 'learn-num.csv') "@timestamp,@message${n}2026-12-26 01:00:00,ERROR JSESSIONID=SESS12345678 from 192.0.2.10"
         $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true; numbered = $true }; search = @{ expression = 'SESS12345678' } }
         try {
-            Import-Module (Join-Path $root 'src\EvidenceManager.psm1')
             $mk = Get-CwlSessionMasker $s
             Assert-Equal '[IP-1]' $mk.Mask('192.0.2.99')
         } finally { Close-CwlSession $s }
@@ -33,7 +32,6 @@ Describe 'マスキング' {
         $x = New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true; numbered = $true } }); Assert-Equal 'JSESSIONID=[SESSION-1]' $x.Mask('JSESSIONID=ABCDEF012345'); Assert-Equal '[SESSION-1]' $x.MaskField('sessionId', 'ABCDEF012345') '本文と列で同じ番号になること'
     }
     It '検索条件に機密情報そのものを指定しても、条件の表記・識別子の列・独自の列・解析エラーに残さない' {
-        Import-Module (Join-Path $root 'src\ExcelExporter.psm1'); Import-Module (Join-Path $root 'src\EvidenceManager.psm1')
         $sid = 'A1B2C3D4E5F6G7H8'; $p = Write-TestFile (Join-Path $dir 'sid.csv') "@timestamp,@message,password,note${n}2026-12-26 01:00:00.000,ERROR JSESSIONID=$sid timeout,p@ss word 1,ERROR memo${n}2026-12-26 01:00:01.000,ERROR other,p@ss word 1,x${n}broken,$sid,p@ss word 1,x,y"
         $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true }; search = @{ expression = "$sid OR ERROR" }; correlation = @{ ids = @($sid) }; exclude = @{ rules = @(@{ field = 'password'; value = 'zzz' }) } }
         try {
@@ -44,8 +42,6 @@ Describe 'マスキング' {
         } finally { Close-CwlSession $s }
     }
     It '機密列の値に空白があっても、合成した本文やエラーの抜粋に一部を残さない' {
-        Import-Module (Join-Path $root 'src\EvidenceManager.psm1')
-        Import-Module (Join-Path $root 'src\Findings.psm1')
         $p = Write-TestFile (Join-Path $dir 'composite.csv') "@timestamp,level,password,note${n}2026-12-26 12:00:00,ERROR,alpha beta gamma,public"
         $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true } }
         try {
@@ -78,7 +74,6 @@ Describe 'マスキング' {
 Describe '数式・制御文字への対策' {
     foreach ($t in '=1+1', '+1', '-1', '@SUM(A1)', "'x", "=cmd|' /C calc'!A0") { It "「$t」を文字列として扱う" { Assert-Equal "'$t" ([Cwl.CellText]::Guard($t)) }.GetNewClosure() }
     It 'CSV の見出しにも数式対策とマスキングを適用する' {
-        Import-Module (Join-Path $root 'src\ExcelExporter.psm1')
         $p = Write-TestFile (Join-Path $dir 'header.csv') "@timestamp,@message,=1+2,192.0.2.2${n}2026-12-26 01:00:00,INFO ok,a,b"
         $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true } }
         try {
@@ -89,7 +84,6 @@ Describe '数式・制御文字への対策' {
         } finally { Close-CwlSession $s }
     }
     It 'CSV の出力をキャンセルしても不完全なファイルを残さない' {
-        Import-Module (Join-Path $root 'src\ExcelExporter.psm1')
         $p = Write-TestFile (Join-Path $dir 'input.csv') "@timestamp,@message${n}2026-12-26 01:00:00,INFO ok"
         $s = Invoke-TestAnalysis $p
         try {
@@ -104,7 +98,6 @@ Describe '数式・制御文字への対策' {
     }
     It '制御文字を見える記号に置き換え、壊れた文字を補う' { Assert-Equal "a`nb`nc    d$([char]0x241B)[0m$([char]0x2400)" ([Cwl.CellText]::Normalize("a`r`nb`rc`td$([char]27)[0m$([char]0)")); Assert-Equal "$([char]0xFFFD)x" ([Cwl.CellText]::Normalize("$([char]0xD800)x")); Assert-Equal '😀' ([Cwl.CellText]::Normalize('😀')) }
     It 'CSV 出力でも、数式として解釈される値を保護し、元に戻せる' {
-        Import-Module (Join-Path $root 'src\ExcelExporter.psm1')
         $p = Write-TestFile (Join-Path $dir 'inj.csv') "@timestamp,@message${n}2026-12-26 01:00:00.000,""=HYPERLINK(""""http://example.com"""",""""x"""")""${n}2026-12-26 01:00:01.000,""a""""b,c${n}d"""
         $s = Invoke-TestAnalysis $p; try { $f = Export-CwlCsv -Session $s -Rows $null -Key 'matched' -Seqs ([Cwl.FilterEngine]::View($s.Load, 'displayed')) -BasePath (Join-Path $dir 'out.xlsx') } finally { Close-CwlSession $s }
         $rows = @(Import-Csv -LiteralPath $f -Encoding UTF8); Assert-Equal 2 $rows.Count; Assert-Equal "'=HYPERLINK(""http://example.com"",""x"")" $rows[0].'メッセージ'; Assert-Equal "a""b,c${n}d" $rows[1].'メッセージ'.Replace("`r`n", "`n")
@@ -142,7 +135,7 @@ Describe '設定' {
 }
 
 Describe 'Excel の起動診断' {
-    $designer = Import-Module (Join-Path $root 'src\ExcelDesigner.psm1') -PassThru
+    $designer = Get-Module CwlAnalysis
     It '制限付きの実行環境で COM 起動が失敗したら、通常のデスクトップでの診断を案内する' {
         $cause = [Runtime.InteropServices.COMException]::new('Server execution failed', 0x80080005)
         $wrapper = [InvalidOperationException]::new('wrapper', $cause)
@@ -184,13 +177,11 @@ Describe 'Excel の起動診断' {
 }
 
 Describe '出力の確定と実行記録' {
-    Import-Module (Join-Path $root 'src\ExcelExporter.psm1')
-    Import-Module (Join-Path $root 'src\EvidenceManager.psm1')
     It '続きのブックも上書き指定がない限り既存ファイルを保護する' {
         $dest = Write-TestFile (Join-Path $dir '続き.xlsx') 'original'
         $x = @{ Session = @{ Config = Get-CwlConfig }; Notices = (New-Object 'System.Collections.Generic.List[string]') }
         $tmp = Write-TestFile (Join-Path $dir 'tmp.xlsx') 'new'
-        $module = Get-Module ExcelExporter
+        $module = Get-Module CwlAnalysis
         $other = & $module { param($x, $tmp, $dest) Move-CwlWorkbookFile $x $tmp $dest } $x $tmp $dest
         Assert-Equal 'original' ([IO.File]::ReadAllText($dest))
         Assert-Equal 'new' ([IO.File]::ReadAllText($other))

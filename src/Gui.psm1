@@ -2,11 +2,7 @@
 # 読み込み・検索・分析・Excel 出力は、STA の専用 Runspace (ワーカー) で実行し、画面はタイマーで進捗と完了を確認する。
 # ワーカーの実行中は条件の変更と新しい処理の開始を受け付けないため、分析結果を同時に書き換えることはない。
 Set-StrictMode -Version 2.0
-Import-Module (Join-Path $PSScriptRoot 'ConfigManager.psm1')
-Import-Module (Join-Path $PSScriptRoot 'AnalysisSession.psm1')
-Import-Module (Join-Path $PSScriptRoot 'EvidenceManager.psm1')
-Import-Module (Join-Path $PSScriptRoot 'Findings.psm1')
-Import-Module (Join-Path $PSScriptRoot 'Cli.psm1')
+Import-Module (Join-Path $PSScriptRoot 'CwlAnalysis.psm1')
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 $script:ui = $null
@@ -114,7 +110,7 @@ function Initialize-UiWorker {
     $rs.ApartmentState = 'STA'; $rs.ThreadOptions = 'ReuseThread'
     $rs.Open()
     $script:ui.Worker = $rs
-    [void](Start-UiJob '準備' 'param($Dir) Set-StrictMode -Version 2.0; $ErrorActionPreference = "Stop"; foreach ($m in "ConfigManager", "AnalysisSession", "EvidenceManager", "Findings", "ExcelExporter") { Import-Module (Join-Path $Dir "$m.psm1") }' @{ Dir = $PSScriptRoot } { } -Silent)
+    [void](Start-UiJob '準備' 'param($Dir) Set-StrictMode -Version 2.0; $ErrorActionPreference = "Stop"; Import-Module (Join-Path $Dir "CwlAnalysis.psm1")' @{ Dir = $PSScriptRoot } { } -Silent)
 }
 
 function Start-UiJob {
