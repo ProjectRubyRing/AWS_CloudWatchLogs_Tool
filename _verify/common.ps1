@@ -24,12 +24,14 @@ $d0 = [DateTime]::UtcNow.Date
 $script:Today = (@(-1, 0, 1 | ForEach-Object { $d0.AddDays($_).ToString('yyyy[-/]MM[-/]dd') }) -join '|')
 $script:TodayC = (@(-1, 0, 1 | ForEach-Object { $d0.AddDays($_).ToString('yyyyMMdd') }) -join '|')
 function Get-Normal([string]$t) {
-    $t = $t -replace '(?i)([\\/])(old|new|ol2)(?=[\\/])', '$1VER'
+    $t = $t -replace '(?i)([\\/])(old|new|ol2|fix)(?=[\\/])', '$1VER'
     $t = $t -replace "(?:$script:Today)([T ]\d\d:\d\d(:\d\d)?(\.\d+)?(Z|\s?[+-]\d\d:\d\d)?)?", 'NOW'
-    $t = $t -replace "(?:$script:TodayC)_\d{6}(_\d+)?", 'STAMP'
+    $t = $t -replace "(?:$script:TodayC)_\d{6}(_\d+)*", 'STAMP'
     $t = $t -replace '~cwl_[0-9a-f]{12}', '~cwl_GUID'
     $t = $t -replace '\d+(\.\d+)? 秒(?=[、）)\s]|$)', 'N 秒'
     $t = $t -replace '(?m)(PID|プロセス)[ =:]*\d+', 'PID'
+    $t = $t -replace '("(?:peakWorkingSetMB|[A-Za-z]*[sS]econds|elapsedMs)"): [\d.]+(E-\d+)?', '$1: N'
     return $t
 }
 function Save-Text([string]$Path, [string]$Text) { [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path)); [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding $false)) }
+function Read-Shared([string]$Path) { $fs = New-Object IO.FileStream $Path, 'Open', 'Read', 'ReadWrite'; $rd = New-Object IO.StreamReader $fs, ([Text.Encoding]::UTF8); try { return $rd.ReadToEnd() } finally { $rd.Dispose() } }

@@ -9,7 +9,7 @@ $h = "@timestamp,@message,@logStream${n}"
 W 'fieldcount.csv' ($h + "2026-12-26 01:00:00.000,ok,s1${n}" + "2026-12-26 01:00:01.000,too,many,fields,here${n}" + "2026-12-26 01:00:02.000${n}" + "2026-12-26 01:00:03.000,ERROR last,s1${n}")
 W 'unclosed.csv' ($h + "2026-12-26 01:00:00.000,ok,s1${n}" + "2026-12-26 01:00:01.000,""never closed ERROR,s1${n}" + "2026-12-26 01:00:02.000,tail,s1${n}")
 W 'quote-middle.csv' ($h + "2026-12-26 01:00:00.000,ab""c""d,s1${n}" + "2026-12-26 01:00:01.000,""x"" y,s1${n}")
-W 'nul.csv' ($h + "2026-12-26 01:00:00.000,ab$([char]0)cd$([char]27)[31mred,s1${n}")
+W 'ctrl.csv' ($h + "2026-12-26 01:00:00.000,ab$([char]0)cd$([char]27)[31mred,s1${n}")
 W 'empty.csv' ''
 W 'bom-only.csv' '' $u8b
 W 'header-only.csv' $h

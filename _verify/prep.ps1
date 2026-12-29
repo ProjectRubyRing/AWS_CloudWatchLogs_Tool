@@ -1,7 +1,7 @@
 ﻿# 旧版 (d3e1d11) と新版 (c1df29f) を取り出し、確認用に同じ書き換えをした写しも作る。
-param([string]$Repo, [string]$Old, [string]$New)
+param([string]$Repo, [string]$Old, [string]$New, [string]$Fix)
 . "$PSScriptRoot\common.ps1"
-foreach ($p in @(@('old', $Old), @('new', $New))) {
+foreach ($p in @(@('old', $Old), @('new', $New), @('fix', $Fix))) {
     $dst = "C:\t\$($p[0])\repo"; [void](New-Item -ItemType Directory -Path $dst -Force)
     & cmd /c "git -C $Repo worktree add --detach --force $dst $($p[1]) 2>nul" | Out-Null; if ($LASTEXITCODE) { throw 'worktree' }
     $m = "C:\t\$($p[0])\tool"; foreach ($d in 'src', 'config', 'docs') { Copy-Tree "$dst\$d" "$m\$d" }; foreach ($f in 'Main.ps1', 'Start.bat', 'Start-CLI.bat', 'VERSION') { Copy-Item "$dst\$f" $m }

@@ -5,7 +5,7 @@ $in = 'C:\v\in'
 $cases = [ordered]@{}
 foreach ($d in 'AggregatedLogs', 'JavaLogs', 'LogEvents', 'LogsInsights', 'StructuredLogs') { $cases["sample-$d"] = "-InputPath ""$in\samples\$d"" -NoExcel -Csv" }
 $cases['all-samples-recurse'] = "-InputPath ""$in\samples"" -Recurse -NoExcel -Csv"
-foreach ($f in 'fieldcount', 'unclosed', 'quote-middle', 'nul', 'empty', 'bom-only', 'header-only', 'blank-lines', 'cr-only', 'crlf', 'badtime', 'nocolumns', 'plain', 'utf16', 'utf16be', 'cp932', 'semicolon', 'dupheader', 'formula', 'epoch', 'longrecord', 'binary') { $cases["file-$f"] = "-InputPath ""$in\$f.csv"" -NoExcel -Csv" }
+foreach ($f in 'fieldcount', 'unclosed', 'quote-middle', 'ctrl', 'empty', 'bom-only', 'header-only', 'blank-lines', 'cr-only', 'crlf', 'badtime', 'nocolumns', 'plain', 'utf16', 'utf16be', 'cp932', 'semicolon', 'dupheader', 'formula', 'epoch', 'longrecord', 'binary') { $cases["file-$f"] = "-InputPath ""$in\$f.csv"" -NoExcel -Csv" }
 $cases['file-tsv'] = "-InputPath ""$in\tab.tsv"" -NoExcel -Csv"
 $cases['mixed-good-and-bad'] = "-InputPath ""$in\empty.csv,$in\ids.csv,$in\binary.csv,$in\unclosed.csv"" -NoExcel -Csv"
 $cases['ids-plain'] = "-InputPath ""$in\ids.csv"" -NoExcel -Csv"
@@ -103,7 +103,7 @@ foreach ($ver in 'old', 'ol2', 'new') {
         }
         foreach ($h in @($act.ToArray() | Where-Object { $_.P.HasExited -or $_.W.Elapsed.TotalSeconds -gt 280 })) {
             [void]$act.Remove($h); $r = Wait-Tool $h 1; $dst = "$Result\$ver\$($h.Name)"
-            $times.Add("$ver`t$($h.Name)`t$([int]$r.Ms)")
+            $times.Add("$ver`t$($h.Name)`t$([int]$r.Ms)`t$(foreach ($j in Get-ChildItem -LiteralPath $h.Root -Recurse -Filter *.run.json) { [regex]::Match([IO.File]::ReadAllText($j.FullName), "peakWorkingSetMB.: (\d+)").Groups[1].Value })")
             Save-Text "$dst\code.txt" "$($r.Code)"; Save-Text "$dst\stdout.txt" (Get-Normal $r.Out); Save-Text "$dst\stderr.txt" (Get-Normal $r.Err)
             foreach ($base in $h.OutDir, "$($h.Tool)\output", "$($h.Tool)\logs", "C:\v\$ver\L") {
                 if (-not (Test-Path -LiteralPath $base) -or ($base -like '*\L' -and $h.Name -ne 'out-long')) { continue }
@@ -126,3 +126,4 @@ foreach ($ver in 'old', 'ol2', 'new') {
 $lock.Dispose()
 Save-Text "$Result\cli-times.tsv" ($times -join "`n")
 "cases: $($cases.Count) real + $($fake.Count) with recorder"
+foreach ($v in 'old', 'ol2', 'new') { $m = @($times | Where-Object { $_ -like "$v`t*" } | ForEach-Object { ($_ -split "`t")[3] } | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ } | Sort-Object); if ($m.Count) { "peak memory $v : median $($m[[int]($m.Count / 2)]) MB, max $($m[-1]) MB (n=$($m.Count))" }; $q = @($times | Where-Object { $_ -like "$v`t*" } | ForEach-Object { [int]($_ -split "`t")[2] } | Sort-Object); "time $v : median $($q[[int]($q.Count / 2)]) ms, sum $(($q | Measure-Object -Sum).Sum) ms" }

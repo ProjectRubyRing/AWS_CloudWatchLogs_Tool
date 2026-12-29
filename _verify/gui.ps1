@@ -40,7 +40,7 @@ Show-CwlGui -Config $cfg -InputPath @("$in\mid.csv") -OutputPath "$Work\出力" 
     foreach ($c in 'message', 'time', 'level', 'stream') { $x = $u.Grid.Columns[$c]; if ($null -eq $x) { Line "no column $c"; continue }; foreach ($r in 1, 2) { Start-UiSort $x.Index; Wait-UiIdle; Line "sort $c $r : $(@(0..20 | ForEach-Object { $u.Grid.RecordAt($_).Index.UtcTicks }) -join ',')" } }
     $u.ViewBox.SelectedItem = 'ERROR 系'; $u.Grid.CurrentCell = $u.Grid.Rows[3].Cells[0]; [Windows.Forms.Application]::DoEvents(); State 'ERROR 系の 4 件目' $u
     for ($i = 0; $i -lt $u.Session.Rules.IdRules.Count; $i++) { $u.ViewBox.SelectedItem = 'ERROR 系'; Update-UiView; $u.Grid.CurrentCell = $u.Grid.Rows[3].Cells[0]; Show-UiRelated $i; Wait-UiIdle; Line "related $i rows=$($u.Grid.RowCount) back=$($u.BackButton.Visible)" }
-    Update-UiView; $u.Grid.CurrentCell = $u.Grid.Rows[3].Cells[0]; Show-UiAround 30; Wait-UiIdle; Line "around rows=$($u.Grid.RowCount)"; Update-UiView
+    Update-UiView; $u.Grid.CurrentCell = $u.Grid.Rows[3].Cells[0]; try { Show-UiAround 30 } catch { Line "around error: $($_.Exception.Message)" }; Wait-UiIdle; Line "around rows=$($u.Grid.RowCount)"; Update-UiView
     Add-UiCondition -Mode '正規表現' -Value '(abc'; Start-UiAnalysis; Wait-UiIdle; State '正規表現の誤り' $u; Test-UiRegex; Wait-UiIdle; Line "regex test: $($u.Messages[$u.Messages.Count - 1])"; $u.SearchGrid.Rows.RemoveAt($u.SearchGrid.Rows.Count - 1)
     $c1 = Read-UiConfig; Write-CwlJson "$Work\cond.json" $c1; $u.SearchGrid.Rows.Clear(); Open-UiConditions "$Work\cond.json"; Wait-UiIdle; Line "roundtrip=$([Cwl.JsonTree]::Write($c1) -ceq [Cwl.JsonTree]::Write((Read-UiConfig)))"
     Open-UiConditions "$in\cfg\broken.json"; Wait-UiIdle; Line "open broken: $($u.Messages[$u.Messages.Count - 1])"
@@ -57,6 +57,6 @@ Show-CwlGui -Config $cfg -InputPath @("$in\mid.csv") -OutputPath "$Work\出力" 
 Save-Text "$Out.txt" (Get-Normal (($L -join "`n") -replace '[A-Za-z]+\.psm1:\d+', 'PSM1:N' -replace '\d+(\.\d+)? 秒', 'N 秒'))
 $logs = (Get-ChildItem "$Work\logs" -File | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
 Save-Text "$Out.log.txt" (Get-Normal ($logs -replace '[A-Za-z]+\.psm1:\d+', 'PSM1:N' -replace '\d+(\.\d+)? 秒', 'N 秒'))
-if (Test-Path "$Work\fake.log") { Save-Text "$Out.fake.txt" (Get-Normal ([IO.File]::ReadAllText("$Work\fake.log"))) }
+if (Test-Path "$Work\fake.log") { Save-Text "$Out.fake.txt" (Get-Normal (Read-Shared "$Work\fake.log")) }
 Save-Text "$Out.files.txt" ((Get-ChildItem "$Work\出力" -File | ForEach-Object { "$(Get-Normal $_.Name)" + $(if ($_.Extension -eq '.csv') { ' ' + (Get-FileHash $_.FullName).Hash }) } | Sort-Object) -join "`n")
 "$Ver scale=$Scale load=$loadMs ms, ready=$($perf.ready) ms, lines=$($L.Count)"
