@@ -1,11 +1,11 @@
-﻿# 起動と、分析エンジンのキャッシュの統合テスト。利用者のキャッシュに触れないように、専用の一時フォルダー (TEMP) を使う。
+﻿# 起動、分析エンジンのキャッシュ、作業ファイルの掃除の統合テスト。利用者のキャッシュに触れないように、専用の一時フォルダー (TEMP) を使う。
 Set-StrictMode -Version 2.0
 Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestHelpers.psm1'); Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'TestFramework.psm1')
 $dir = New-TestDirectory; $n = "`n"; $tool = Join-Path $dir 'ツール 配置'; Copy-TestTool $tool
 $exe = (Get-Process -Id $PID).Path; $main = Join-Path $tool 'Main.ps1'
 $csv = Write-TestFile (Join-Path $dir 'a.csv') "@timestamp,@message${n}2026-12-26 01:00:00.000,ERROR x${n}2026-12-26 01:00:01.000,INFO y"
 
-# TEMP の名前は英数字だけにする。日本語版以外の Windows では、日本語を含む TEMP で C# のコンパイラが動かないため。
+# TEMP の名前は英数字だけにする。日本語版以外の Windows でも、コンパイル用のフォルダーを切り替えない通常の動作を確かめるため。
 $tempBase = Join-Path ([IO.Path]::GetTempPath()) ('cwlstart ' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 function New-TempRoot { $t = Join-Path $tempBase ([Guid]::NewGuid().ToString('N').Substring(0, 8)); [void](New-Item -ItemType Directory -Path $t -Force); return $t }
 function Start-Child {
@@ -25,6 +25,14 @@ function Invoke-Clear {
     param([string]$Temp, [string]$Custom)
     $old = $env:TEMP, $env:TMP
     try { $env:TEMP = $Temp; $env:TMP = $Temp; Clear-CwlTempDirectory (Get-CwlConfig -Override @{ performance = @{ tempDirectory = $Custom } }) } finally { $env:TEMP, $env:TMP = $old }
+}
+# 使用中の作業ファイルの更新日時を古くする。[IO.File]::SetLastWriteTime は削除を共有せずに開くため、使用中のファイルには使えない。
+if (-not ('CwlTest.FileTime' -as [type])) { Add-Type -Namespace CwlTest -Name FileTime -MemberDefinition '[DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetFileTime(Microsoft.Win32.SafeHandles.SafeFileHandle file, IntPtr created, IntPtr accessed, ref long written);' }
+function Set-OldSpool {
+    param([string]$Path, [double]$Days)
+    $fs = New-Object IO.FileStream $Path, ([IO.FileMode]::Open), ([IO.FileAccess]::Write), ([IO.FileShare]'ReadWrite, Delete')
+    try { $time = (Get-Date).AddDays(-$Days).ToFileTime(); Assert-True ([CwlTest.FileTime]::SetFileTime($fs.SafeFileHandle, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$time)) '更新日時を変えられません' } finally { $fs.Dispose() }
+    Assert-Close $Days ((Get-Date) - (Get-Item -LiteralPath $Path).LastWriteTime).TotalDays 0.01
 }
 
 Describe '制限付きの言語モードでの起動' {
@@ -83,6 +91,59 @@ Describe '古いキャッシュの掃除' {
         finally { $p.StandardInput.WriteLine(); $r = Wait-Child $p }
         Assert-Equal 0 $r.Code $r.Err; Assert-Match ([regex]::Escape((Split-Path -Leaf $f))) $r.Out
         Invoke-Clear $t (Join-Path $t 'custom'); Assert-True (-not (Test-Path -LiteralPath $f)) '使い終わった古いキャッシュが残っています'
+    }
+}
+
+Describe '一時フォルダーの名前' {
+    # 日本語・ハングル・タイ文字・アクセント付きの文字を混ぜ、どの言語の Windows でも、既定の文字コード (ANSI) では表せない名前にする。
+    $name = '一時 한글 ไทย é'; $module = Get-Module CwlAnalysis
+    function New-NamedTemp { $t = Join-Path (New-TempRoot) $name; [void](New-Item -ItemType Directory -Path $t); return $t }
+    function Get-CompilerDirectory { return , @("$env:LOCALAPPDATA\Temp", "$env:SystemRoot\Temp", $env:ProgramData | ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory -Filter 'CwlAnalysisTool_*' -ErrorAction SilentlyContinue } | ForEach-Object { $_.FullName }) }
+    It '既定の文字コードで表せない名前でも起動して分析でき、キャッシュを次の起動でも使い、コンパイル用のフォルダーを残さない' {
+        $t = New-NamedTemp; $before = Get-CompilerDirectory
+        $r = Invoke-Tool $t "-InputPath ""$csv"" -OutputPath ""$t\out"" -NoExcel -Csv"; Assert-Equal 0 $r.Code $r.Err; $c = Get-Cache $t; Assert-Equal 1 $c.Count
+        $r = Invoke-Tool $t '-Version'; Assert-Equal 0 $r.Code $r.Err; $d = Get-Cache $t; Assert-Equal 1 $d.Count; Assert-Equal $c[0].Name $d[0].Name; Assert-Equal $c[0].LastWriteTimeUtc $d[0].LastWriteTimeUtc
+        Assert-Equal $before (Get-CompilerDirectory)
+    }
+    It '既定の文字コードで表せない名前で、キャッシュも作れない場合に起動する' { $t = New-NamedTemp; $before = Get-CompilerDirectory; [void](Write-TestFile (Join-Path $t 'CwlAnalysisTool') 'フォルダーを作れないようにするためのファイル'); $r = Invoke-Tool $t '-Version'; Assert-Equal 0 $r.Code $r.Err; Assert-Equal $before (Get-CompilerDirectory) }
+    It 'Excel を使うときのコンパイルにも成功し、環境変数を元に戻す' {
+        $t = New-NamedTemp; $r = Wait-Child (Start-Child $t "-Command ""`$ErrorActionPreference = 'Stop'; `$old = `$env:TMP, `$env:TEMP; `$m = Import-Module '$tool\src\CwlAnalysis.psm1' -DisableNameChecking -PassThru; & `$m { [void](Test-CwlRestrictedToken) }; ('CwlNative.Window' -as [type]).Name; `$env:TMP -ceq `$old[0]; `$env:TEMP -ceq `$old[1]; exit 0""")
+        Assert-Equal 0 $r.Code $r.Err; Assert-Equal @('Window', 'True', 'True') @($r.Out.Trim() -split '\r?\n')
+    }
+    It '切り替えるのは、既定の文字コードで表せない文字がある場合だけにする' {
+        foreach ($x in @(932, 'C:\一時 ソ表', $true), @(932, 'C:\森鷗外', $false), @(932, 'C:\café', $false), @(1252, 'C:\café', $true), @(1252, 'C:\日本語', $false), @(65001, "C:\$name", $true)) { Assert-Equal $x[2] (& $module { param($t, $e) Test-CwlAnsiText $t $e } $x[1] ([Text.Encoding]::GetEncoding($x[0]))) "$($x[0]) $($x[1])" }
+    }
+    It 'コンパイル用のフォルダーは、使える場所に毎回別の名前で作り、ほかの利用者に見せない' {
+        $a = New-TempRoot; $parents = @('', (Join-Path $a 'ない'), $a); if (-not (& $module { param($t) Test-CwlAnsiText $t } $name)) { $parents = @(New-NamedTemp) + $parents }
+        $d = @(1..2 | ForEach-Object { & $module { param($p) New-CwlCompilerDirectory $p } $parents }); Assert-Equal 2 $d.Count; Assert-True ($d[0] -ne $d[1]); foreach ($x in $d) { Assert-Equal $a (Split-Path -Parent $x) }
+        $acl = Get-Acl -LiteralPath $d[0]; Assert-True $acl.AreAccessRulesProtected; $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $sids = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique); Assert-Equal @(@('S-1-5-18', 'S-1-5-32-544', $me) | Sort-Object -Unique) $sids
+    }
+}
+
+Describe '作業ファイルの掃除' {
+    It '1 日以上開いたままの画面があるときに別の起動で読み込んでも、その画面のログを読める' {
+        $t = New-TempRoot
+        $p = Start-Child $t "-Command ""`$ErrorActionPreference = 'Stop'; Import-Module '$tool\src\CwlAnalysis.psm1' -DisableNameChecking; `$s = New-CwlSession (Get-CwlConfig); Invoke-CwlLoad `$s '$csv'; Split-Path -Leaf `$s.Load.Store.SpoolPath; [void][Console]::In.ReadLine(); `$r = `$s.Load.Store.OpenReader(); `$r.Read(0).Message; `$r.Read(1).Message; `$r.Dispose(); Close-CwlSession `$s; exit 0"""
+        try { $spool = Join-Path $t ('CwlAnalysisTool\' + $p.StandardOutput.ReadLine()); Set-OldSpool $spool 2; $r = Invoke-Tool $t "-InputPath ""$csv"" -OutputPath ""$t\out"" -NoExcel"; Assert-Equal 0 $r.Code $r.Err; Assert-True (Test-Path -LiteralPath $spool) '使用中の作業ファイルが消えています' }
+        finally { $p.StandardInput.WriteLine(); $r = Wait-Child $p }
+        Assert-Equal 0 $r.Code $r.Err; Assert-Equal @('ERROR x', 'INFO y') @($r.Out.Trim() -split '\r?\n'); Assert-True (-not (Test-Path -LiteralPath $spool)) '使い終わった作業ファイルが残っています'
+    }
+    It '使用中の作業ファイルは、ほかのプログラムからも消せない' {
+        $t = New-TempRoot; $store = New-Object Cwl.LogStore $t, (Get-TestRules)
+        try { Set-OldSpool $store.SpoolPath 2; Assert-Throws { [IO.File]::Delete($store.SpoolPath) }; Assert-True (Test-Path -LiteralPath $store.SpoolPath); $store.OpenReader().Dispose() } finally { $store.Dispose() }
+        Assert-True (-not (Test-Path -LiteralPath $store.SpoolPath)) '使い終わった作業ファイルが残っています'
+    }
+    foreach ($custom in $false, $true) {
+        It "一時フォルダーの設定が$(if ($custom) { 'ある' } else { 'ない' })場合に、以前の版の画面が使っているものを残し、異常終了で残った 1 日より前のものを消す" {
+            $t = New-TempRoot; $user = Join-Path $t '利用者 のフォルダー'; $d = if ($custom) { $user } else { Join-Path $t 'CwlAnalysisTool' }
+            $left = "$d\cwl_$('a' * 32).tmp"; $recent = "$d\cwl_$('b' * 32).tmp"; $memo = "$d\memo.tmp"; $used = "$d\cwl_$('c' * 32).tmp"; Set-OldFile $left 2; Set-OldFile $recent 0; Set-OldFile $memo 400
+            # 以前の版は、使用中でも削除できる共有の指定 (FileShare.Delete) で開いている。
+            $fs = New-Object IO.FileStream $used, ([IO.FileMode]::CreateNew), ([IO.FileAccess]::ReadWrite), ([IO.FileShare]'ReadWrite, Delete'); $clear = { Invoke-Clear $t $(if ($custom) { $user } else { '' }) }
+            try { $fs.WriteByte(1); $fs.Flush(); Set-OldSpool $used 2; & $clear; Assert-True (Test-Path -LiteralPath $used) '使用中のファイルが消えています' } finally { $fs.Dispose() }
+            Assert-True (-not (Test-Path -LiteralPath $left)) '異常終了で残ったファイルが消えていません'; Assert-True (Test-Path -LiteralPath $recent) '新しいファイルが消えています'; Assert-True (Test-Path -LiteralPath $memo) '関係のないファイルが消えています'
+            Set-OldFile $used 2; & $clear; Assert-True (-not (Test-Path -LiteralPath $used)) '使い終わったファイルが残っています'
+        }.GetNewClosure()
     }
 }
 try { [IO.Directory]::Delete($tempBase, $true) } catch { Write-Verbose $_.Exception.Message }

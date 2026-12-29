@@ -5646,7 +5646,8 @@ namespace Cwl
             Directory.CreateDirectory(tempDirectory);
             _path = System.IO.Path.Combine(tempDirectory, "cwl_" + Guid.NewGuid().ToString("N") + ".tmp");
             // DeleteOnClose により、異常終了時も OS が一時ファイルを削除する。
-            _writer = new FileStream(_path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete, 1 << 20,
+            // 使用中にほかのプロセスが消せないように、FileShare.Delete は指定しない。
+            _writer = new FileStream(_path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite, 1 << 20,
                 FileOptions.DeleteOnClose | FileOptions.SequentialScan);
         }
 
