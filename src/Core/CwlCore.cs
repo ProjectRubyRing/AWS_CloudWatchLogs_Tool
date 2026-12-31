@@ -94,20 +94,23 @@ namespace Cwl
             if (TimeColumn >= 0)
             {
                 Match m = Regex.Match(Columns[TimeColumn].Name, @"\(\s*(?:@?\w+\s*,\s*)?(\d+)\s*(ms|s|m|h|d|w)\w*\s*\)", RegexOptions.IgnoreCase);
-                if (m.Success)
+                long n;
+                BinTicks = 0;
+                if (m.Success && long.TryParse(m.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out n) && n > 0)
                 {
-                    long n = long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                    long unit;
                     switch (m.Groups[2].Value.ToLowerInvariant())
                     {
-                        case "ms": BinTicks = n * TimeSpan.TicksPerMillisecond; break;
-                        case "s": BinTicks = n * TimeSpan.TicksPerSecond; break;
-                        case "m": BinTicks = n * TimeSpan.TicksPerMinute; break;
-                        case "h": BinTicks = n * TimeSpan.TicksPerHour; break;
-                        case "d": BinTicks = n * TimeSpan.TicksPerDay; break;
-                        case "w": BinTicks = n * 7 * TimeSpan.TicksPerDay; break;
+                        case "ms": unit = TimeSpan.TicksPerMillisecond; break;
+                        case "s": unit = TimeSpan.TicksPerSecond; break;
+                        case "m": unit = TimeSpan.TicksPerMinute; break;
+                        case "h": unit = TimeSpan.TicksPerHour; break;
+                        case "d": unit = TimeSpan.TicksPerDay; break;
+                        default: unit = 7 * TimeSpan.TicksPerDay; break;
                     }
-                    BinBasis = "列名の指定";
+                    if (n <= long.MaxValue / unit) BinTicks = n * unit;
                 }
+                if (BinTicks > 0) BinBasis = "列名の指定";
                 else
                 {
                     List<long> t = new List<long>();
@@ -1026,7 +1029,7 @@ namespace Cwl
 
     public sealed class Anomaly
     {
-        /// <summary>急増 / 集中 / 途絶 / 閾値超過</summary>
+        /// <summary>急増 / 集中 / 途絶 / 閾値以上</summary>
         public string Kind = "";
         public string Method = "";
         public string Metric = "";
@@ -1302,7 +1305,7 @@ namespace Cwl
                 a.Limit = r.GapThresholdSeconds;
                 a.Baseline = r.IntervalP95Seconds;
                 a.Unit = "秒";
-                a.Note = (g.Edge.Length > 0 ? g.Edge + "。取得対象の期間が、指定した期間より短い可能性もあります" : "ログが出力されなかった時間帯です。直ちに停止や障害を意味するものではありません") + " (収集範囲・出力頻度・転送遅延を確認してください)";
+                a.Note = (g.Edge.Length > 0 ? g.Edge + "。取得対象の期間が、指定した期間より短い可能性もあります" : "集計対象のログがない時間帯です。システムの停止や障害とは限りません") + " (収集範囲・出力頻度・転送遅延を確認してください)";
                 r.Anomalies.Add(a);
             }
             long intervals = r.Total - r.NoTime - 1;
@@ -1453,14 +1456,14 @@ namespace Cwl
             if (o.ErrorCountThreshold > 0)
             {
                 Runs run = new Runs(r, "閾値", "ERROR 系件数", "件");
-                run.Kind = "閾値超過";
+                run.Kind = "閾値以上";
                 foreach (Bucket b in r.Series.Buckets) if (b.Error >= o.ErrorCountThreshold) run.Add(b, b.Error, null, o.ErrorCountThreshold, "利用者が設定した閾値以上");
                 Status(r, "閾値", "ERROR 系件数", "判定済み", o.ErrorCountThreshold.ToString("#,##0.##", CultureInfo.InvariantCulture) + " 件以上" + run.Detail, run.Count, r.Series.Buckets.Count, null, o.ErrorCountThreshold, "件");
             }
             if (o.ErrorRateThreshold > 0)
             {
                 Runs run = new Runs(r, "閾値", "エラー率", "%");
-                run.Kind = "閾値超過";
+                run.Kind = "閾値以上";
                 foreach (Bucket b in r.Series.Buckets) if (b.Total >= o.MinCount && 100.0 * b.Error / b.Total >= o.ErrorRateThreshold) run.Add(b, 100.0 * b.Error / b.Total, null, o.ErrorRateThreshold, "利用者が設定した閾値以上");
                 Status(r, "閾値", "エラー率", "判定済み", o.ErrorRateThreshold.ToString("0.##", CultureInfo.InvariantCulture) + "% 以上 (" + o.MinCount + " 件以上の区間)" + run.Detail, run.Count, r.Series.Buckets.Count, null, o.ErrorRateThreshold, "%");
             }
@@ -3135,7 +3138,8 @@ namespace Cwl
             using (SHA256CryptoServiceProvider sha = full ? new SHA256CryptoServiceProvider() : null)
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan))
             {
-                byte[] buf = new byte[1 << 20];
+                int capacity = (int)Math.Min(1 << 20, Math.Min(maxBytes, r.Size));
+                byte[] buf = new byte[Math.Max(4096, capacity)];
                 while (pos < maxBytes)
                 {
                     if (progress != null) progress.ThrowIfCancelled();
@@ -3685,6 +3689,32 @@ namespace Cwl
             public TermMatcher[][] ExprTerms; // 条件式の除外規則
             public bool[] Hits;
             public DisplayClock Clock;
+            private readonly List<TermMatcher> _payload = new List<TermMatcher>();
+            private InputFile _file;
+            private bool[] _fields;
+            public bool NeedsPayload { get { return _payload.Count != 0; } }
+
+            public void Include(TermMatcher term)
+            {
+                if (!term.RequiresPayload) return;
+                _payload.Add(term);
+                NeedIds |= term.RequiresIds;
+                NeedLine |= term.RequiresLine;
+            }
+
+            // 読み込み順に走査するので、列の位置はファイルが変わったときだけ求める。
+            public bool[] FieldsFor(InputFile file)
+            {
+                if (file == _file) return _fields;
+                _file = file;
+                _fields = new bool[file.ColumnNames.Length];
+                foreach (TermMatcher term in _payload)
+                {
+                    if (!term.SelectFields(file, _fields)) { _fields = null; break; }
+                }
+                return _fields;
+            }
+
             public void Dispose() { if (Reader != null) Reader.Dispose(); }
         }
 
@@ -3760,14 +3790,11 @@ namespace Cwl
                         // .NET Framework の Regex は内部ランナーのキャッシュ (1 スロット) を持つため、スレッドごとに独立したインスタンスを生成して競合を避ける。
                         Local l = new Local();
                         l.Clock = new DisplayClock(spec.DisplayZone);
-                        bool needPayload = false;
                         l.Terms = new TermMatcher[search == null ? 0 : search.Terms.Count];
                         for (int i = 0; i < l.Terms.Length; i++)
                         {
                             l.Terms[i] = new TermMatcher(search.Terms[i], store, spec.RegexTimeoutMs);
-                            needPayload |= l.Terms[i].RequiresPayload;
-                            l.NeedIds |= l.Terms[i].RequiresIds;
-                            l.NeedLine |= l.Terms[i].RequiresLine;
+                            l.Include(l.Terms[i]);
                         }
                         int maxTerms = l.Terms.Length;
                         l.Rules = new TermMatcher[rules.Count];
@@ -3781,22 +3808,18 @@ namespace Cwl
                                 for (int k = 0; k < l.ExprTerms[i].Length; k++)
                                 {
                                     l.ExprTerms[i][k] = new TermMatcher(ruleExpr[i].Terms[k], store, spec.RegexTimeoutMs);
-                                    needPayload |= l.ExprTerms[i][k].RequiresPayload;
-                                    l.NeedIds |= l.ExprTerms[i][k].RequiresIds;
-                                    l.NeedLine |= l.ExprTerms[i][k].RequiresLine;
+                                    l.Include(l.ExprTerms[i][k]);
                                 }
                             }
                             else if (ruleTerms[i] != null)
                             {
                                 l.Rules[i] = new TermMatcher(ruleTerms[i], store, spec.RegexTimeoutMs);
-                                needPayload |= l.Rules[i].RequiresPayload;
-                                l.NeedIds |= l.Rules[i].RequiresIds;
-                                l.NeedLine |= l.Rules[i].RequiresLine;
+                                l.Include(l.Rules[i]);
                             }
                         }
                         // 検索式と各除外式は順に評価し、式ごとに必要な範囲をすべて上書きする。
                         l.Hits = new bool[maxTerms];
-                        if (needPayload) { l.Reader = store.OpenReader(); l.Record = new LogRecord(); }
+                        if (l.NeedsPayload) { l.Reader = store.OpenReader(); l.Record = new LogRecord(); }
                         else if (needMatcher) l.Record = new LogRecord();
                         lock (locals) locals.Add(l);
                         return l;
@@ -3868,7 +3891,7 @@ namespace Cwl
                     else if (!InRange(ix.UtcTicks, spec, l.Clock)) { p.Disposition[i] = (byte)Disposition.OutOfRange; continue; }
                 }
                 LogRecord rec = l.Record;
-                if (l.Reader != null) l.Reader.ReadInto(from + i, rec, l.NeedIds, l.NeedLine);
+                if (l.Reader != null) l.Reader.ReadInto(from + i, rec, l.NeedIds, l.NeedLine, l.FieldsFor(store.Files[ix.FileId]));
                 else if (rec != null) rec.SetIndex(store, from + i, ix);
                 bool matched = true, timedOut = false;
                 if (search != null)
@@ -4452,6 +4475,9 @@ namespace Cwl
         public long TotalRecords, ValidRecords, ErrorRecords, AggregateRows;
         public long TimestampFailures, WithoutZone, RegexTimeouts;
         public long DuplicateById, DuplicateAcrossFiles, RepeatInFile;
+        // 全ログ・除外ログの列は、検索や集計から外れたレコードの値も含めて決める。
+        public bool[] HasId;
+        public bool HasHttpStatus;
         public int IngestionMetric = -1;
 
         public bool HasAggregates { get { foreach (InputFile f in Store.Files) if (f.IsAggregated && f.FatalError.Length == 0) return true; return false; } }
@@ -4617,6 +4643,7 @@ namespace Cwl
             LoadResult result = new LoadResult();
             result.Options = options;
             RuleSet rules = BuildRules(options, result);
+            result.HasId = new bool[rules.IdRules.Count];
             rules.Validate();
 
             long bytes = 0;
@@ -4630,7 +4657,6 @@ namespace Cwl
             {
                 store.LevelBasis.AddRange(LevelDetector.BasisNames(rules));
                 CompiledEnricherRules compiled = new CompiledEnricherRules(rules);
-                HashCollector hashes = new HashCollector();
                 progress.Begin("ファイルの確認 (ハッシュ計算・文字コード判定)", bytes);
                 for (int i = 0; i < options.Files.Count; i++)
                 {
@@ -4648,6 +4674,7 @@ namespace Cwl
                     catch (Exception ex) { if (!IsFileProblem(ex)) throw; f.FatalError = Describe(ex); }
                 }
 
+                HashCollector hashes = new HashCollector(store.Files.Exists(f => f.ColEventId >= 0 || f.ColPtr >= 0));
                 progress.Begin("CSV の読み込みと解析", bytes);
                 foreach (InputFile f in store.Files)
                 {
@@ -4871,7 +4898,7 @@ namespace Cwl
         private static void AddIssue(LogStore store, InputFile f, LoadOptions o, bool isError, string kind, string reason, long from, long to, long recordNo, string raw)
         {
             if (isError) f.ErrorRecords++;
-            else if (store.Issues.Count - CountErrors(store) >= o.MaxWarnings) { store.SuppressedWarnings++; return; }
+            else if (store.RecordedWarnings >= o.MaxWarnings) { store.SuppressedWarnings++; return; }
             ParseIssue i = new ParseIssue();
             i.FileId = f.Id;
             i.IsError = isError;
@@ -4882,13 +4909,7 @@ namespace Cwl
             i.RecordNo = recordNo;
             if (raw != null) store.AppendRaw(i, raw);
             store.Issues.Add(i);
-        }
-
-        private static long CountErrors(LogStore store)
-        {
-            long n = 0;
-            foreach (InputFile f in store.Files) n += f.ErrorRecords;
-            return n;
+            if (!isError) store.RecordedWarnings++;
         }
 
         private static IEnumerable<List<RawRecord>> Batches(IEnumerable<RawRecord> source, ProgressState progress, InputFile f)
@@ -4924,7 +4945,6 @@ namespace Cwl
 
         private static void LoadLogs(InputFile f, LogStore store, LoadOptions o, CompiledEnricherRules compiled, HashCollector hashes, LoadResult result, ProgressState progress)
         {
-            long prev = long.MinValue;
             int batchNo = 0;
             OrderedParallel.Run<List<RawRecord>, RecordEnricher, ParsedBatch>(
                 Batches(ReadRecords(f, store, o), progress, f), o.Degree,
@@ -4970,6 +4990,9 @@ namespace Cwl
                         ix.ThreadId = store.Threads.Add(p.Thread);
                         int seq = store.AppendSerialized(ref ix, payload, offsets[i], lengths[i]);
                         hashes.Add(p);
+                        if (ix.HttpStatus > 0) result.HasHttpStatus = true;
+                        if (p.Ids != null)
+                            for (int k = 0; k < p.Ids.Length; k++) if (!string.IsNullOrEmpty(p.Ids[k])) result.HasId[k] = true;
                         if (p.Metrics != null)
                         {
                             for (int k = 0; k < p.Metrics.Count; k++) { MetricPoint m = p.Metrics[k]; m.Seq = seq; store.MetricPoints.Add(m); }
@@ -4992,14 +5015,7 @@ namespace Cwl
                             }
                             continue;
                         }
-                        if (p.TimeKind == TsKind.WithZone) f.TimestampWithZone++;
-                        else if (p.TimeKind == TsKind.WithoutZone) f.TimestampWithoutZone++;
-                        else f.TimestampEpoch++;
-                        long t = ix.UtcTicks;
-                        if (t < f.MinTicks) f.MinTicks = t;
-                        if (t > f.MaxTicks) f.MaxTicks = t;
-                        if (prev != long.MinValue) { if (t > prev) f.AscendingPairs++; else if (t < prev) f.DescendingPairs++; else f.EqualPairs++; }
-                        prev = t;
+                        f.ObserveTime(ix.UtcTicks, p.TimeKind);
                     }
                     if ((++batchNo & 31) == 0) progress.SampleMemory();
                 });
@@ -5025,9 +5041,7 @@ namespace Cwl
                     TsKind k; string why;
                     if (tp.TryParse(r.Fields[timeCol], out ticks, out k, out why))
                     {
-                        if (k == TsKind.WithoutZone) f.TimestampWithoutZone++; else if (k == TsKind.WithZone) f.TimestampWithZone++; else f.TimestampEpoch++;
-                        if (ticks < f.MinTicks) f.MinTicks = ticks;
-                        if (ticks > f.MaxTicks) f.MaxTicks = ticks;
+                        f.ObserveTime(ticks, k);
                     }
                     else
                     {
@@ -5053,12 +5067,17 @@ namespace Cwl
             private readonly ChunkedArray<ulong> _ia = new ChunkedArray<ulong>();
             private readonly ChunkedArray<ulong> _ib = new ChunkedArray<ulong>();
             private readonly ChunkedArray<byte> _kind = new ChunkedArray<byte>();
+            private readonly bool _hasIdColumns;
             private int _withId;
+
+            // 識別子の列がどのファイルにもなければ、1 件あたり 17 バイトの作業領域を省ける。
+            public HashCollector(bool hasIdColumns) { _hasIdColumns = hasIdColumns; }
 
             public void Add(ParsedRecord p)
             {
                 _ca.Add(p.ContentHash.A);
                 _cb.Add(p.ContentHash.B);
+                if (!_hasIdColumns) return;
                 _ia.Add(p.IdHash.A);
                 _ib.Add(p.IdHash.B);
                 _kind.Add(p.IdHashKind);
@@ -5134,7 +5153,7 @@ namespace Cwl
                 List<int> keysInOrder = new List<int>();
                 for (int i = 0; i < group.Count; i++)
                 {
-                    int key = _kind[group[i]] != 0 ? -1 : store.Index[group[i]].FileId;
+                    int key = _hasIdColumns && _kind[group[i]] != 0 ? -1 : store.Index[group[i]].FileId;
                     List<int> l;
                     if (!bySource.TryGetValue(key, out l)) { l = new List<int>(); bySource[key] = l; keysInOrder.Add(key); }
                     l.Add(group[i]);
@@ -5522,11 +5541,29 @@ namespace Cwl
         public double LoadSeconds;
         public readonly List<string> Warnings = new List<string>();
 
+        private long _previousTime = TimestampParser.Unknown;
+
+        internal void ObserveTime(long ticks, TsKind kind)
+        {
+            if (kind == TsKind.WithZone) TimestampWithZone++;
+            else if (kind == TsKind.WithoutZone) TimestampWithoutZone++;
+            else TimestampEpoch++;
+            if (ticks < MinTicks) MinTicks = ticks;
+            if (ticks > MaxTicks) MaxTicks = ticks;
+            if (_previousTime != TimestampParser.Unknown)
+            {
+                if (ticks > _previousTime) AscendingPairs++;
+                else if (ticks < _previousTime) DescendingPairs++;
+                else EqualPairs++;
+            }
+            _previousTime = ticks;
+        }
+
         public string OrderLabel
         {
             get
             {
-                if (ValidRecords < 2) return "-";
+                if (AscendingPairs == 0 && DescendingPairs == 0 && EqualPairs == 0) return "-";
                 if (DescendingPairs == 0 && AscendingPairs == 0) return "同一時刻のみ";
                 if (DescendingPairs == 0) return "昇順";
                 if (AscendingPairs == 0) return "降順";
@@ -5637,6 +5674,7 @@ namespace Cwl
         public readonly List<ParseIssue> Issues = new List<ParseIssue>();
         /// <summary>Issues に載せきれなかった警告の件数 (エラーは全件を記録する)。</summary>
         public long SuppressedWarnings;
+        internal int RecordedWarnings;
         public readonly ChunkedArray<MetricPoint> MetricPoints = new ChunkedArray<MetricPoint>();
         public readonly RuleSet Rules;
 
@@ -5796,19 +5834,34 @@ namespace Cwl
         {
             int n = Count;
             int[] order = new int[n];
-            // 昇順の CSV や日時列のない CSV ではソートもキー配列も不要。
+            // 時系列に並んだ入力ではソート用のキー配列を作らない。日時不明は末尾に置く。
             long previous = long.MinValue;
-            bool sorted = true;
+            bool sorted = true, descending = true;
             for (int i = 0; i < n; i++)
             {
                 order[i] = i;
-                if (!sorted) continue;
+                if (!sorted && !descending) continue;
                 long t = Index[i].UtcTicks;
                 if (t == TimestampParser.Unknown) t = long.MaxValue;
                 if (t < previous) sorted = false;
+                if (i > 0 && t > previous) descending = false;
                 previous = t;
             }
             if (sorted) return order;
+            if (descending)
+            {
+                // 同時刻のログは読み込み順を維持し、時刻のグループだけを逆順にする。
+                int end = n, at = 0;
+                while (end > 0)
+                {
+                    int start = end - 1;
+                    long time = Index[start].UtcTicks;
+                    while (start > 0 && Index[start - 1].UtcTicks == time) start--;
+                    for (int i = start; i < end; i++) order[at++] = i;
+                    end = start;
+                }
+                return order;
+            }
             long[] keys = new long[n];
             for (int i = 0; i < n; i++)
             {
@@ -5904,6 +5957,11 @@ namespace Cwl
             /// <summary>既存の LogRecord インスタンスへ読み込む。不要な識別子・行番号の復元を省ける。</summary>
             public void ReadInto(int seq, LogRecord r, bool readIds, bool readLine)
             {
+                ReadInto(seq, r, readIds, readLine, null);
+            }
+
+            internal void ReadInto(int seq, LogRecord r, bool readIds, bool readLine, bool[] fields)
+            {
                 RecIndex ix = _store.Index[seq];
                 if (_tmp.Length < ix.Length) _tmp = new byte[Math.Max(ix.Length, _tmp.Length * 2)];
                 ReadBytes(ix.Offset, _tmp, ix.Length);
@@ -5911,7 +5969,18 @@ namespace Cwl
                 r.SetIndex(_store, seq, ix);
                 int n = (int)GetLong(ref p);
                 string[] f = r.Fields != null && r.Fields.Length == n ? r.Fields : new string[n];
-                for (int i = 0; i < n; i++) f[i] = GetString(ref p);
+                if (fields == null || fields.Length != n)
+                {
+                    for (int i = 0; i < n; i++) f[i] = GetField(ref p, f[i]);
+                }
+                else
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (fields[i]) f[i] = GetString(ref p);
+                        else { int len = (int)GetLong(ref p); p += len; f[i] = null; }
+                    }
+                }
                 r.Fields = f;
                 if (!readIds && !readLine) return;
                 int m = (int)GetLong(ref p);
@@ -5963,6 +6032,23 @@ namespace Cwl
                     if (b < 0x80) return (long)v;
                     shift += 7;
                 }
+            }
+
+            // 全列検索では、ログレベルやストリーム名など同じ値が続く列が多い。
+            // ASCII のみなら UTF-8 のバイト列と直接比較でき、同一の文字列を作り直さずに済む。
+            private string GetField(ref int p, string previous)
+            {
+                int n = (int)GetLong(ref p);
+                if (n == 0) return "";
+                int start = p;
+                p += n;
+                if (previous != null && previous.Length == n)
+                {
+                    int i = 0;
+                    while (i < n && _tmp[start + i] < 128 && _tmp[start + i] == previous[i]) i++;
+                    if (i == n) return previous;
+                }
+                return Encoding.UTF8.GetString(_tmp, start, n);
             }
 
             private string GetString(ref int p)
@@ -6741,7 +6827,7 @@ namespace Cwl
                 {
                     for (int k = 0; k < _rules.Metrics.Count; k++)
                     {
-                        if (_rules.Metrics[k].Id != "column:" + file.ColumnNames[c]) continue;
+                        if (!string.Equals(_rules.Metrics[k].Id, "column:" + file.ColumnNames[c], StringComparison.OrdinalIgnoreCase)) continue;
                         mc.Metric = (ushort)k;
                         double f;
                         mc.IsTime = TimeUnits.TryFactor(unit, out f);
@@ -8152,6 +8238,25 @@ namespace Cwl
         internal bool RequiresIds { get { return _src == Source.Id; } }
         internal bool RequiresLine { get { return _src == Source.Line; } }
 
+        // 全列検索と、複数列から本文を組み立てる場合は列を絞らない。
+        internal bool SelectFields(InputFile file, bool[] fields)
+        {
+            switch (_src)
+            {
+                case Source.AllColumns: return false;
+                case Source.Message:
+                case Source.Json:
+                    if (file.ColMessage < 0) return false;
+                    fields[file.ColMessage] = true;
+                    break;
+                case Source.Column:
+                    int column = _cols[file.Id];
+                    if (column >= 0) fields[column] = true;
+                    break;
+            }
+            return true;
+        }
+
         public TermMatcher(SearchTerm t, LogStore store, int timeoutMs)
         {
             _t = t;
@@ -8566,7 +8671,6 @@ namespace Cwl
 
         private bool IsEmittedToken(string secret, Group g, string source)
         {
-            if (secret.StartsWith("[MASKED:", StringComparison.Ordinal)) return true;
             if (_emitted.Contains(secret)) return true;
             // 「password=[AWS-SECRET-1]」のように、正規表現の都合で末尾の「]」を含まずに一致した既発行トークンも二重置換しない。
             if (g.Success && secret[0] == '[' && g.Index + g.Length < source.Length && source[g.Index + g.Length] == ']' && _emitted.Contains(secret + "]")) return true;
@@ -9637,12 +9741,40 @@ namespace Cwl
             "ddd MMM d HH:mm:ss yyyy", "ddd MMM dd HH:mm:ss yyyy", "M/d/yyyy h:mm:ss tt", "M/d/yyyy h:mm tt"
         };
 
+        // 正規表現の数字には全角数字も含まれるが、数値化と小数秒の計算には ASCII が必要。
+        public static string NormalizeDigits(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s;
+            char[] chars = null;
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] < 128 || !char.IsDigit(s[i])) continue;
+                if (chars == null) chars = s.ToCharArray();
+                chars[i] = (char)('0' + CharUnicodeInfo.GetDecimalDigitValue(s[i]));
+            }
+            return chars == null ? s : new string(chars);
+        }
+
+        /// <summary>解析に成功した終了条件に時刻の指定がなかったかを調べる。</summary>
+        public static bool IsDateOnly(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            string s = text.Trim();
+            if (s.Length > 64) return false;
+            if (s.Length == 8 && IsNumeric(NormalizeDigits(s)) && s.IndexOf('.') < 0) return true;
+            Match m = Japanese.Match(s);
+            return m.Success && !m.Groups["h"].Success && !m.Groups["z"].Success;
+        }
+
         private bool TryParseOther(string s, out long utcTicks, out TsKind kind, out string reason)
         {
             utcTicks = Unknown;
             kind = TsKind.None;
             reason = null;
             if (s.Length > 64) { reason = "日時として解釈できません"; return false; }
+            string normalized = NormalizeDigits(s);
+            // 数字を変換した場合だけ、ISO 形式や yyyyMMdd の判定もやり直す。
+            if (normalized != s) return TryParse(normalized, out utcTicks, out kind, out reason);
 
             if (Regex.IsMatch(s, @"^\d(?:\.\d+)?[Ee]\+\d{1,2}$"))
             {

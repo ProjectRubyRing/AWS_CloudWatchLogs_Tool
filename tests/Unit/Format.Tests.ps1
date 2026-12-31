@@ -87,4 +87,33 @@ Describe '集計結果の再集計の制限' {
         } finally { Close-CwlSession $s }
     }
 }
+Describe '数値列の割り当てと入力ファイルの記録' {
+    It '列名の大文字・小文字が設定と異なっても各ファイルの単位で換算して集計する' {
+        $p = Write-TestFile (Join-Path $dir 'first.csv') "@timestamp,@message,ElapsedCustom${n}2026-12-26T00:00:00Z,INFO a,0.25"
+        $q = Write-TestFile (Join-Path $dir 'second.csv') "@timestamp,@message,ELAPSEDCUSTOM${n}2026-12-26T00:01:00Z,INFO b,150"
+        $s = Invoke-TestAnalysis @($p, $q) @{ input = @{ metricColumns = @{ elapsedCustom = 's' }; files = @(@{ path = $q; metricColumns = @{ ELAPSEDCUSTOM = 'ms' } }) } }
+        try {
+            Assert-Equal 1 $s.Analysis.Metrics.Count
+            $m = $s.Analysis.Metrics[0]
+            Assert-Equal 2 $m.All.Count
+            Assert-Equal 'ms' $m.Rule.Unit
+            Assert-Equal 200 $m.All.Mean
+        } finally { Close-CwlSession $s }
+    }
+    It '日時を比較できないファイルを「同一時刻のみ」と表示しない' {
+        $p = Write-TestFile (Join-Path $dir 'no-time.csv') "message,code${n}INFO alpha,A1${n}INFO beta,B2"
+        $s = Invoke-TestAnalysis $p
+        try { Assert-Equal '-' $s.Load.Store.Files[0].OrderLabel } finally { Close-CwlSession $s }
+    }
+    It '集計結果の日時も実際の並び順で記録し、過大な区間指定は行間隔から推定する' {
+        $p = Write-TestFile (Join-Path $dir 'bins.csv') "bin(999999999999999999999999m),errorCount${n}2026-12-26 01:05:00,4${n}2026-12-26 01:00:00,2"
+        $s = Invoke-TestAnalysis $p @{ input = @{ kind = 'aggregate' } }
+        try {
+            $file = $s.Load.Store.Files[0]
+            Assert-Equal '降順' $file.OrderLabel
+            Assert-Equal ([TimeSpan]::FromMinutes(5).Ticks) $file.Aggregate.BinTicks
+            Assert-Equal '行間隔からの推定' $file.Aggregate.BinBasis
+        } finally { Close-CwlSession $s }
+    }
+}
 Complete-Tests

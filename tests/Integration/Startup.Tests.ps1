@@ -101,8 +101,10 @@ Describe '一時フォルダーの名前' {
     function Get-CompilerDirectory { return , @("$env:LOCALAPPDATA\Temp", "$env:SystemRoot\Temp", $env:ProgramData | ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory -Filter 'CwlAnalysisTool_*' -ErrorAction SilentlyContinue } | ForEach-Object { $_.FullName }) }
     It '既定の文字コードで表せない名前でも起動して分析でき、キャッシュを次の起動でも使い、コンパイル用のフォルダーを残さない' {
         $t = New-NamedTemp; $before = Get-CompilerDirectory
+        $existing = Write-TestFile (Join-Path $t '保持.txt') 'keep'
         $r = Invoke-Tool $t "-InputPath ""$csv"" -OutputPath ""$t\out"" -NoExcel -Csv"; Assert-Equal 0 $r.Code $r.Err; $c = Get-Cache $t; Assert-Equal 1 $c.Count
         $r = Invoke-Tool $t '-Version'; Assert-Equal 0 $r.Code $r.Err; $d = Get-Cache $t; Assert-Equal 1 $d.Count; Assert-Equal $c[0].Name $d[0].Name; Assert-Equal $c[0].LastWriteTimeUtc $d[0].LastWriteTimeUtc
+        Assert-Equal 'keep' ([IO.File]::ReadAllText($existing).Trim())
         Assert-Equal $before (Get-CompilerDirectory)
     }
     It '既定の文字コードで表せない名前で、キャッシュも作れない場合に起動する' { $t = New-NamedTemp; $before = Get-CompilerDirectory; [void](Write-TestFile (Join-Path $t 'CwlAnalysisTool') 'フォルダーを作れないようにするためのファイル'); $r = Invoke-Tool $t '-Version'; Assert-Equal 0 $r.Code $r.Err; Assert-Equal $before (Get-CompilerDirectory) }

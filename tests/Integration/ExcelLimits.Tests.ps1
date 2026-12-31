@@ -17,7 +17,7 @@ Describe 'Excel 出力 (行数の上限)' {
         $r = Export-Limited @{ maxRowsPerSheet = 200; maxRowsPerWorkbook = 200; fileName = 'books' }; Assert-Equal 3 $r.Files.Count; $m = @(foreach ($p in $r.Files) { $b = Read-WorkbookValues $p; foreach ($k in $b.Sheets.Keys) { if ($k -like '04_全ログ*') { Get-TableRows $b.Sheets[$k] @('No.', 'メッセージ') | ForEach-Object { "$($_['No.'])=$($_['メッセージ'])" } } } })
         Assert-Equal 450 $m.Count; Assert-Equal '1=INFO message 0' $m[0]; Assert-Equal '450=INFO message 449' $m[449]; Assert-True (($r.Notices -join ' ') -match '続き') '分割したことを知らせる'
     }
-    It '超過分を CSV に出力する設定でも、全件がそろう' { $r = Export-Limited @{ maxRowsPerWorkbook = 200; overflow = 'csv'; fileName = 'csv' }; $c = @($r.Files | Where-Object { $_ -like '*.csv' }); Assert-Equal 1 $c.Count; Assert-Equal 450 @(Import-Csv -LiteralPath $c[0] -Encoding UTF8).Count }
+    It '超過分を CSV に出力する設定でも、全件がそろう' { $r = Export-Limited @{ maxRowsPerWorkbook = 200; overflow = 'csv'; fileName = 'csv' }; Assert-Equal @('all') $r.CsvKeys; $c = @($r.Files | Where-Object { $_ -like '*.csv' }); Assert-Equal 1 $c.Count; Assert-Equal 450 @(Import-Csv -LiteralPath $c[0] -Encoding UTF8).Count }
     It 'Excel のプロセスを残さない' { Assert-True ($pids.Count -ge 3); foreach ($p in $pids) { Assert-True (Wait-ExcelExit $p 1) "PID $p" }; $mine = @(Get-CimInstance Win32_Process -Filter "Name='EXCEL.EXE'" | Where-Object { $_.ParentProcessId -eq $PID }); Assert-Equal 0 $mine.Count }
 }
 Complete-Tests

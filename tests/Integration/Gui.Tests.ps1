@@ -17,6 +17,20 @@ Show-CwlGui -Config (Get-CwlConfig) -InputPath @(Join-Path $dir 'ログ.csv') -O
     Describe 'GUI' {
         It '起動時に指定したファイルの形式を判定して表示する' { Wait-UiIdle; Assert-Equal 1 $u.Files.Count; Assert-Match 'B: Logs Insights' $u.FormatBox.Text; Assert-Match 'UTF-8' $u.FormatBox.Text; Assert-Equal '@message' $u.MapGrid.Rows[1].Cells['column'].Value }
         It '14 の設定・表示領域がある' { Assert-Equal @('ファイル', '列の割り当て', '検索', '除外', '日時・レベル', '集計・出力') @($u.Tabs.TabPages | ForEach-Object { $_.Text }); foreach ($k in 'FormatBox', 'MapGrid', 'SearchGrid', 'ExpressionBox', 'TimeoutBox', 'ExcludeGrid', 'StartBox', 'LevelList', 'StreamList', 'Grid', 'SheetGrid', 'Bar', 'LogBox') { Assert-True ($null -ne $u[$k]) $k }; Assert-Equal 12 $u.Kpi.Count }
+        It '任意の時差・集計間隔・前後 0 秒を設定に戻せる' {
+            $initial = Read-UiConfig
+            try {
+                $c = Copy-CwlValue $initial
+                $c.input.timeZone = '+05:30'; $c.display.timeZone = '-03:30'
+                $c.analysis.intervalSeconds = 37; $c.correlation.windowSeconds = 0
+                Write-UiConfig $c
+                $saved = Read-UiConfig
+                Assert-Equal '+05:30' $saved.input.timeZone
+                Assert-Equal 'UTC-03:30' $saved.display.timeZone
+                Assert-Equal 37 $saved.analysis.intervalSeconds
+                Assert-Equal 0 $saved.correlation.windowSeconds
+            } finally { Write-UiConfig $initial }
+        }
         It '分析の実行中も画面が応答し、件数サマリーと一覧を表示する' {
             $u.SearchGrid.Rows.Clear(); Add-UiCondition -Mode '正規表現' -Value 'ERROR|Exception'; Add-UiExclude -Name 'HC' -Value 'ELB-HealthChecker'; Start-UiAnalysis
             $max = 0; $sw = [Diagnostics.Stopwatch]::StartNew(); while ($null -ne $u.Job) { [Windows.Forms.Application]::DoEvents(); $max = [Math]::Max($max, $sw.ElapsedMilliseconds); $sw.Restart(); Start-Sleep -Milliseconds 5 }
@@ -75,6 +89,16 @@ Show-CwlGui -Config (Get-CwlConfig) -InputPath @(Join-Path $dir 'ログ.csv') -O
             foreach ($r in $u.SheetGrid.Rows) { if ($r.Tag -notin 'summary', 'conditions') { $r.Cells['mode'].Value = '出力しない' } }; $u.CsvBox.Checked = $true; $u.FileNameBox.Text = '画面から出力'; Start-UiExport
             $max = 0; $sw = [Diagnostics.Stopwatch]::StartNew(); while ($null -ne $u.Job) { [Windows.Forms.Application]::DoEvents(); $max = [Math]::Max($max, $sw.ElapsedMilliseconds); $sw.Restart(); Start-Sleep -Milliseconds 5 }
             Assert-Equal $null $u.LastError; Assert-Equal @('.csv', '.xlsx') @($u.LastFiles | ForEach-Object { [IO.Path]::GetExtension($_) } | Sort-Object); foreach ($f in $u.LastFiles) { Assert-True (Test-Path -LiteralPath $f) $f }; Assert-True ($max -lt 2000) "画面が $max ミリ秒応答しませんでした"
+        }
+        It 'ファイル一覧のない設定でも相対パスで指定したファイルの条件を反映する' {
+            $c = Get-CwlConfig
+            $c.input.files = @(@{ path = (Resolve-Path -LiteralPath $u.Files[0].Path -Relative); label = '再読み込み' })
+            $p = Join-Path $ctx.Dir '個別設定.json'; Write-CwlJson $p $c
+            Open-UiConditions $p; Wait-UiIdle
+            Assert-True $u.NeedLoad
+            Assert-Equal '再読み込み' $u.Files[0].Settings.label
+            Start-UiAnalysis; Wait-UiIdle
+            Assert-Equal '再読み込み' $u.Session.Load.Store.Files[0].Label
         }
         It '表示倍率に合わせて部品の大きさを変える' { # 日本語フォントがない環境 (英語版の CI など) では、Windows が代わりのフォントを選ぶ。
             if (@((New-Object Drawing.Text.InstalledFontCollection).Families | Where-Object { $_.Name -eq 'Meiryo UI' }).Count) { Assert-Equal 'Meiryo UI' $u.Form.Font.Name }; Assert-True ([Math]::Abs($u.LabelBox.Width - 130 * $u.Scale) -le 2) "幅 $($u.LabelBox.Width)、倍率 $($u.Scale)" }

@@ -182,24 +182,32 @@ function Add-UiFiles {
     $u = $script:ui
     try { $files = Resolve-CwlInputFiles -Path $Path -Pattern ([string[]]@($u.Config.input.patterns)) -Recurse:$u.RecurseBox.Checked }
     catch { [void](Show-UiMessage (Get-CwlErrorInfo $_).Message 'Warning'); return }
-    $new = @($files | Where-Object { $f = $_; -not @($u.Files | Where-Object { $_.Path -eq $f }).Count })
+    $known = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($f in $u.Files) { [void]$known.Add($f.Path) }
+    $new = @($files | Where-Object { $known.Add($_) })
     if ($new.Count -eq 0) { Add-UiLog '追加できる新しい CSV ファイルはありませんでした。' 'WARN'; return }
-    foreach ($f in $new) { $u.Files.Add(@{ Path = $f; Settings = (New-UiFileSettings $f); Info = $null }) }
+    $overrides = Get-CwlFileOverrides $u.Config
+    foreach ($f in $new) { $u.Files.Add(@{ Path = $f; Settings = (New-UiFileSettings $overrides[$f]); Info = $null }) }
     Add-UiLog "$($new.Count) ファイルを追加しました。"
     Start-UiInspect
 }
 
 function New-UiFileSettings {
-    <# 設定ファイルの input.files に同じパスがあれば、その設定を引き継ぐ。 #>
-    param([string]$Path)
+    param($Override)
     $s = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
     $s['mapping'] = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
     $s['metricColumns'] = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($f in @($script:ui.Config.input.files)) {
-        if ($f -isnot [Collections.IDictionary] -or [string](Get-CwlField $f 'path' '') -ne $Path) { continue }
-        foreach ($k in $f.Keys) { if ($k -ne 'path') { $s[$k] = Copy-CwlValue $f[$k] } }
+    if ($null -ne $Override) {
+        foreach ($k in $Override.Keys) { if ($k -ne 'path') { $s[$k] = Copy-CwlValue $Override[$k] } }
     }
     return $s
+}
+
+function Set-UiFileInfo {
+    param($Files)
+    $byPath = @{}
+    foreach ($f in $script:ui.Files) { $byPath[$f.Path] = $f }
+    foreach ($info in $Files) { if ($byPath.ContainsKey($info.Path)) { $byPath[$info.Path].Info = $info } }
 }
 
 function Start-UiInspect {
@@ -213,7 +221,7 @@ function Start-UiInspect {
     $session = New-CwlSession $config $u.Progress
     [void](Start-UiJob '形式の判定' 'param($Session, $Paths) $Session.Rules = New-Object Cwl.RuleSet; $o = New-CwlLoadOptions $Session $Paths; foreach ($f in $o.Files) { [Cwl.Loader]::Inspect($f, $o) }' @{ Session = $session; Paths = [string[]]@($todo | ForEach-Object { $_.Path }) } {
             param($r)
-            foreach ($i in $r) { foreach ($f in $script:ui.Files) { if ($f.Path -eq $i.Path) { $f.Info = $i } } }
+            Set-UiFileInfo $r
             Update-UiFiles
         } -Silent)
 }
@@ -437,10 +445,13 @@ function Write-UiConfig {
     try {
         $u.RecurseBox.Checked = [bool]$c.input.recurse
         $zone = [string]$c.input.timeZone
-        $u.InputZoneBox.SelectedItem = @($u.InputZones.Keys | Where-Object { $u.InputZones[$_] -eq $zone })[0]
-        if ($null -eq $u.InputZoneBox.SelectedItem) { $label = "$zone"; $u.InputZones[$label] = $zone; [void]$u.InputZoneBox.Items.Add($label); $u.InputZoneBox.SelectedItem = $label }
+        $label = $u.InputZones.Keys | Where-Object { $u.InputZones[$_] -eq $zone } | Select-Object -First 1
+        if (-not $label) { $label = $zone; $u.InputZones[$label] = $zone; [void]$u.InputZoneBox.Items.Add($label) }
+        $u.InputZoneBox.SelectedItem = $label
         $dz = Resolve-CwlTimeZone $c.display.timeZone
-        foreach ($i in $u.DisplayZoneBox.Items) { if ($i.Id -eq $dz.Id) { $u.DisplayZoneBox.SelectedItem = $i } }
+        $choice = $u.DisplayZoneBox.Items | Where-Object { $_.Id -eq $dz.Id } | Select-Object -First 1
+        if ($null -eq $choice) { [void]$u.DisplayZoneBox.Items.Add($dz); $choice = $dz }
+        $u.DisplayZoneBox.SelectedItem = $choice
         $u.ExpressionBox.Text = [string]$c.search.expression; $u.ExprCaseBox.Checked = [bool]$c.search.caseSensitive; $u.MultilineBox.Checked = [bool]$c.search.multiline; $u.SinglelineBox.Checked = [bool]$c.search.singleline
         $u.TimeoutBox.Value = [Math]::Max($u.TimeoutBox.Minimum, [Math]::Min($u.TimeoutBox.Maximum, [decimal]$c.search.regexTimeoutMs))
         $u.WithinBox.SelectedIndex = if ($c.search.withinGroup -eq 'or') { 0 } else { 1 }; $u.BetweenBox.SelectedIndex = if ($c.search.betweenGroups -eq 'and') { 0 } else { 1 }
@@ -459,10 +470,10 @@ function Write-UiConfig {
         $u.StartBox.Text = [string]$c.time.start; $u.EndBox.Text = [string]$c.time.end; $u.EndInclusiveBox.Checked = [bool]$c.time.endInclusive; $u.TodStartBox.Text = [string]$c.time.timeOfDayStart; $u.TodEndBox.Text = [string]$c.time.timeOfDayEnd; $u.UnknownBox.Checked = [bool]$c.time.includeUnknown
         $u.DedupBox.SelectedIndex = [Math]::Max([int]0, [Array]::IndexOf(@('none', 'byid', 'acrossfiles', 'all'), ([string]$c.dedup).ToLowerInvariant()))
         $u.TargetBox.SelectedIndex = if ($c.analysis.target -eq 'population') { 0 } else { 1 }
-        $label = @($script:Intervals.Keys | Where-Object { $script:Intervals[$_] -eq [double]$c.analysis.intervalSeconds })[0]
+        $label = $script:Intervals.Keys | Where-Object { $script:Intervals[$_] -eq [double]$c.analysis.intervalSeconds } | Select-Object -First 1
         $u.IntervalBox.Text = if ($label) { $label } else { "$($c.analysis.intervalSeconds) 秒" }
-        $u.ThresholdBox.Value = if ($c.metricThresholds.ContainsKey('*')) { [decimal][Math]::Min([double]86400000, [double]$c.metricThresholds['*']) } else { 0 }
-        $u.CorrBox.Text = @($c.correlation.ids) -join ', '; $u.CorrTimeBox.Text = @($c.correlation.times) -join ', '; $u.WindowBox.Value = [decimal][Math]::Max([double]1, [Math]::Min([double]86400, [double]$c.correlation.windowSeconds))
+        $u.ThresholdBox.Value = if ($c.metricThresholds.ContainsKey('*')) { [decimal]$c.metricThresholds['*'] } else { 0 }
+        $u.CorrBox.Text = @($c.correlation.ids) -join ', '; $u.CorrTimeBox.Text = @($c.correlation.times) -join ', '; $u.WindowBox.Value = [decimal]$c.correlation.windowSeconds
         $u.TitleBox.Text = [string]$c.report.title; $u.AuthorBox.Text = [string]$c.report.author; $u.OrgBox.Text = [string]$c.report.organization; $u.ClassBox.Text = [string]$c.report.classification
         $u.FileNameBox.Text = [string]$c.excel.fileName; $u.MaskBox.Checked = [bool]$c.masking.enabled; $u.MaskNumberBox.Checked = [bool]$c.masking.numbered; $u.MaskCustomBox.Lines = [string[]]@($c.masking.customPatterns); $u.CsvBox.Checked = [bool]$c.csv.displayed
         foreach ($r in $u.SheetGrid.Rows) { $r.Cells['mode'].Value = switch ([string]$c.excel.sheets[[string]$r.Tag]) { 'hide' { '非表示' } 'omit' { '出力しない' } default { '表示' } } }
@@ -495,6 +506,15 @@ function Open-UiConditions {
     Add-UiLog "条件を読み込みました: $Path"
     $files = @($c.input.paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
     if ($files.Count) { $script:ui.Files.Clear(); Add-UiFiles $files }
+    elseif ($script:ui.Files.Count) {
+        # 一覧を保持しても、列の割り当てや数値列の設定が変わると再判定が必要。
+        $overrides = Get-CwlFileOverrides $c
+        foreach ($f in $script:ui.Files) {
+            if ($overrides.ContainsKey($f.Path)) { $f.Settings = New-UiFileSettings $overrides[$f.Path] }
+            $f.Info = $null
+        }
+        Start-UiInspect
+    }
 }
 
 # ======================================================================== 分析と結果の表示
@@ -535,7 +555,7 @@ function Complete-UiLoad {
     <# 読み込んだデータを、画面で使うセッションとして確定する。 #>
     $u = $script:ui
     $u.NeedLoad = $false; $u.LoadedZone = $u.PendingZone; $u.Session = $u.Pending
-    foreach ($f in $u.Session.Load.Store.Files) { foreach ($x in $u.Files) { if ($x.Path -eq $f.Path) { $x.Info = $f } } }
+    Set-UiFileInfo $u.Session.Load.Store.Files
 }
 
 function Update-UiAll { Update-UiSummary; Update-UiView; Update-UiAnalysis }
@@ -759,7 +779,7 @@ function Start-UiExport {
     $u.Session.StartedAt = Get-Date
     Add-UiLog $(if ($CsvOnly) { 'CSV の出力を開始しました。' } else { 'Excel 資料の作成を開始しました。' })
     $csvJob = 'param($Session, $Dir) $base = Get-CwlOutputPath $Session $Dir; $f = Export-CwlCsv -Session $Session -Rows $null -Key "matched" -Seqs ([Cwl.FilterEngine]::View($Session.Load, "displayed")) -BasePath $base; $m = Write-CwlManifest $Session @($f) ([IO.Path]::ChangeExtension($f, $null).TrimEnd(".")); [pscustomobject]@{ Files = @($f); Notices = @(); Manifest = $m }'
-    $excelJob = 'param($Session, $Dir) $r = Export-CwlExcel $Session $Dir; $files = New-Object "System.Collections.Generic.List[string]"; $files.AddRange([string[]]$r.Files); if ($Session.Config.csv.displayed) { $files.Add((Export-CwlCsv -Session $Session -Rows $null -Key "matched" -Seqs ([Cwl.FilterEngine]::View($Session.Load, "displayed")) -BasePath $r.Files[0])) }; $m = Write-CwlManifest $Session $files.ToArray() ([IO.Path]::ChangeExtension($r.Files[0], $null).TrimEnd(".")); [pscustomobject]@{ Files = $files.ToArray(); Notices = $r.Notices; Manifest = $m }'
+    $excelJob = 'param($Session, $Dir) $r = Export-CwlExcel $Session $Dir; $files = New-Object "System.Collections.Generic.List[string]"; $files.AddRange([string[]]$r.Files); if ($Session.Config.csv.displayed -and $r.CsvKeys -notcontains "matched") { $files.Add((Export-CwlCsv -Session $Session -Rows $null -Key "matched" -Seqs ([Cwl.FilterEngine]::View($Session.Load, "displayed")) -BasePath $r.Files[0])) }; $m = Write-CwlManifest $Session $files.ToArray() ([IO.Path]::ChangeExtension($r.Files[0], $null).TrimEnd(".")); [pscustomobject]@{ Files = $files.ToArray(); Notices = $r.Notices; Manifest = $m }'
     [void](Start-UiJob $(if ($CsvOnly) { 'CSV 出力' } else { 'Excel 出力' }) $(if ($CsvOnly) { $csvJob } else { $excelJob }) @{ Session = $u.Session; Dir = $u.OutputPath } {
             param($r)
             $u = $script:ui; $x = $r[$r.Count - 1]
@@ -897,9 +917,9 @@ function New-UiOutputTab {
     $u = $script:ui
     $u.IntervalBox = New-Ui ComboBox @{ DropDownStyle = 'DropDown'; Width = 110 }; [void]$u.IntervalBox.Items.AddRange([object[]]@($script:Intervals.Keys)); $u.IntervalBox.Text = '自動'
     $u.TargetBox = New-Ui ComboBox @{ DropDownStyle = 'DropDownList'; Width = 330 }; [void]$u.TargetBox.Items.AddRange([object[]]@('日時範囲内の全ログ (検索条件に関係なく集計)', '検索に一致したログだけ')); $u.TargetBox.SelectedIndex = 0
-    $u.ThresholdBox = New-Ui NumericUpDown @{ Minimum = 0; Maximum = 86400000; Value = 0; Increment = 100; Width = 90; ThousandsSeparator = $true }; $u.Tip.SetToolTip($u.ThresholdBox, '処理時間などがこの値を超えた件数と割合を算出します。0 の場合は算出しません')
+    $u.ThresholdBox = New-Ui NumericUpDown @{ Minimum = 0; Maximum = 1e12; Value = 0; Increment = 100; Width = 90; ThousandsSeparator = $true }; $u.Tip.SetToolTip($u.ThresholdBox, '処理時間などがこの値を超えた件数と割合を算出します。0 の場合は算出しません')
     $u.DedupBox = New-Ui ComboBox @{ DropDownStyle = 'DropDownList'; Width = 330 }; [void]$u.DedupBox.Items.AddRange([object[]]@('検出のみ (除外しない)', 'イベント ID が一致するものを除外', '別ファイル間で内容が一致するものも除外', '同一ファイル内の繰り返しも含めて除外')); $u.DedupBox.SelectedIndex = 0
-    $u.CorrBox = New-Ui TextBox @{ Width = 330 }; $u.CorrTimeBox = New-Ui TextBox @{ Width = 200 }; $u.WindowBox = New-Ui NumericUpDown @{ Minimum = 1; Maximum = 86400; Value = 60; Width = 70 }
+    $u.CorrBox = New-Ui TextBox @{ Width = 330 }; $u.CorrTimeBox = New-Ui TextBox @{ Width = 200 }; $u.WindowBox = New-Ui NumericUpDown @{ Minimum = 0; Maximum = ([DateTime]::MaxValue.Ticks / [TimeSpan]::TicksPerSecond); Value = 60; Width = 70 }
     foreach ($k in 'TitleBox', 'AuthorBox', 'OrgBox', 'ClassBox', 'FileNameBox', 'FolderBox') { $u[$k] = New-Ui TextBox @{ Width = 330 } }
     $u.FolderBox.Width = 250; $u.Tip.SetToolTip($u.FileNameBox, '空欄の場合は日時から自動で付けます。同じ名前のファイルがあれば番号を付け、上書きしません'); $u.Tip.SetToolTip($u.ClassBox, '表紙に表示する区分 (例: 社外秘)')
     $u.MaskBox = New-Ui CheckBox @{ Text = 'マスキングを適用 (IP アドレス・メール・認証情報など)'; AutoSize = $true; Margin = '3,4,3,3' }; $u.MaskNumberBox = New-Ui CheckBox @{ Text = '同じ値に同じ番号を付ける ([IP-1] など)'; AutoSize = $true; Margin = '3,4,3,3' }

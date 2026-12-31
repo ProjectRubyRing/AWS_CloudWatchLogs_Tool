@@ -250,4 +250,77 @@ Describe '分析結果の説明と時間帯別の集計' {
         } finally { Close-CwlSession $s }
     }
 }
+Describe '検索範囲とレポートの整合性' {
+    It '集計対象から外れたレコードにだけある識別子と HTTP ステータスも一覧に残す' {
+        $p = Write-TestFile (Join-Path $dir 'fields.csv') "@timestamp,@message,requestId,httpStatus${n}2026-12-26T01:00:00Z,INFO ok,,${n}2026-12-26T01:00:01Z,ERROR failed,req-1234,503"
+        $s = Invoke-TestAnalysis $p @{ exclude = @{ levels = @('ERROR') } }
+        try {
+            Assert-Equal 0 $s.Analysis.Ids.Count
+            Assert-Equal 0 $s.Analysis.HttpRecords
+            foreach ($key in 'excluded', 'all') {
+                $seqs = [Cwl.FilterEngine]::View($s.Load, $key)
+                $csv = Export-CwlCsv $s $null $key $seqs (Join-Path $dir 'out.xlsx')
+                $last = @(Import-Csv -LiteralPath $csv -Encoding UTF8)[-1]
+                Assert-Equal 'req-1234' $last.'Request ID'
+                Assert-Equal '503' $last.HTTP
+            }
+        } finally { Close-CwlSession $s }
+    }
+    It '検索に一致した全件を除外した場合は、一致なしと区別して説明する' {
+        $p = New-LogCsv @(@{ t = 0; m = 'ERROR failed' }, @{ t = 1; m = 'INFO done' })
+        $s = Invoke-TestAnalysis $p @{ search = @{ pattern = 'failed' }; exclude = @{ levels = @('ERROR') }; analysis = @{ target = 'displayed' } }
+        try {
+            Assert-Equal 1 $s.Filter.Matched
+            Assert-Equal 0 $s.Analysis.Total
+            Assert-Match '一致.*1 件.*すべて.*除外' ((Get-CwlFindings $s).Overview -join ' ')
+        } finally { Close-CwlSession $s }
+    }
+    It 'エラー件数が閾値ちょうどでも該当し、説明にも等号を含める' {
+        $s = Invoke-TestAnalysis (New-LogCsv @(@{ t = 0; m = 'ERROR failed' })) @{ anomaly = @{ errorCountThreshold = 1; errorRateThreshold = 100; minCount = 1 } }
+        try {
+            $hits = @($s.Analysis.Anomalies | Where-Object { $_.Method -eq '閾値' })
+            Assert-Equal 2 $hits.Count
+            foreach ($hit in $hits) { Assert-Equal $hit.Limit $hit.Value; Assert-Equal '閾値以上' $hit.Kind }
+        } finally { Close-CwlSession $s }
+    }
+    It '実行記録の警告は 0 件なら空配列、複数あれば 1 件ずつ格納する' {
+        $s = Invoke-TestAnalysis (New-LogCsv @(@{ t = 0; m = 'INFO ok' })) @{ input = @{ timeZone = 'UTC' }; masking = @{ enabled = $true } }
+        try {
+            Assert-Equal 0 (Get-CwlSessionWarnings $s).Length
+            Assert-Equal 0 (New-CwlManifest $s).warnings.Count
+            $s.Warnings.Add('連絡先 example@example.org')
+            $s.Warnings.Add('次の警告')
+            $json = Write-CwlManifest $s @() (Join-Path $dir 'warnings')
+            Assert-Equal @('連絡先 [MASKED:EMAIL]', '次の警告') (Read-CwlJson $json).warnings
+        } finally { Close-CwlSession $s }
+    }
+}
+Describe '降順のファイルと同時刻のイベント' {
+    It '同時刻の並びは読み込み順を守り、先頭の日時不明は末尾に置く' {
+        $p = Write-TestFile (Join-Path $dir 'reverse.csv') "@timestamp,@message${n}invalid,u${n}invalid,v${n}2026-12-26T00:00:02Z,a${n}2026-12-26T00:00:02Z,b${n}2026-12-26T00:00:01Z,c${n}2026-12-26T00:00:00Z,d${n}2026-12-26T00:00:00Z,e"
+        $s = Invoke-TestAnalysis $p
+        try { Assert-Equal @(5, 6, 4, 2, 3, 0, 1) $s.Load.Order } finally { Close-CwlSession $s }
+    }
+}
+Describe '異常候補がない場合のレポート' {
+    It '日時のないログを異常なしと扱わない' {
+        $s = Invoke-TestAnalysis (Write-TestFile (Join-Path $dir 'no-dates.csv') "@message${n}INFO ok${n}WARN retry")
+        try { Assert-Match '日時.*判定できません' (Get-CwlFindings $s).AnomalyNote } finally { Close-CwlSession $s }
+    }
+    It '1 件で判定できない場合と、2 件の間隔を判定できた場合を区別する' {
+        $p = New-LogCsv @(@{ t = 0; m = 'INFO a' })
+        $s = Invoke-TestAnalysis $p
+        try { Assert-Match '不足.*判定できません' (Get-CwlFindings $s).AnomalyNote } finally { Close-CwlSession $s }
+        $s = Invoke-TestAnalysis @($p, (New-LogCsv @(@{ t = 1; m = 'INFO b' })))
+        try { Assert-Match '候補は見つかりません' (Get-CwlFindings $s).AnomalyNote } finally { Close-CwlSession $s }
+    }
+}
+Describe 'サマリーの記録期間' {
+    It '小数秒のある記録時刻をそのまま示し、経過時間が概算であることを明記する' {
+        # AddSeconds の丸めは .NET の版で異なるため、ミリ秒を含む元の文字列を指定する。
+        $p = Write-TestFile (Join-Path $dir 'precision.csv') "@timestamp,@message${n}2026-12-26T01:00:00Z,INFO start${n}2026-12-26T01:01:01.900Z,INFO end"
+        $s = Invoke-TestAnalysis $p
+        try { Assert-Match '記録期間.*01:01\.9 .*約 1 分 2 秒' ((Get-CwlFindings $s).Overview -join ' ') } finally { Close-CwlSession $s }
+    }
+}
 Complete-Tests

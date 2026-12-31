@@ -142,4 +142,45 @@ Describe '日時範囲の境界' {
     It '時刻だけの条件・日をまたぐ時間帯' { Assert-Equal @(0, 1, 2) @(Find-Logs @{} @{ time = @{ timeOfDayStart = '10:00'; timeOfDayEnd = '10:00:02' } }); Assert-Equal 10 @(Find-Logs @{} @{ time = @{ timeOfDayStart = '22:00'; timeOfDayEnd = '10:30' } }).Count; Assert-Equal 0 @(Find-Logs @{} @{ time = @{ timeOfDayStart = '22:00'; timeOfDayEnd = '09:59' } }).Count }
 }
 Close-CwlSession $base
+Describe '検索と除外で参照する列の組み合わせ' {
+    It '列の順番が違うファイルをまたいで、本文・JSON・任意の列・識別子・行番号を同時に使える' {
+        $p = Write-TestFile (Join-Path $dir 'ab.csv') "@timestamp,@message,requestId,code${n}2026-12-26T00:00:00Z,`"{`"`"action`"`":`"`"saved`"`"}`",req-A,200"
+        $q = Write-TestFile (Join-Path $dir 'ba.csv') "code,requestId,@message,@timestamp${n}500,req-B,`"{`"`"action`"`":`"`"saved`"`"}`",2026-12-26T00:00:01Z"
+        $s = Invoke-TestAnalysis @($p, $q) @{ performance = @{ degreeOfParallelism = 1 }; search = @{ expression = 'json.action=saved AND requestId:req AND line=2' }; exclude = @{ rules = @(@{ type = 'expression'; value = 'code>=500 AND message:saved' }) } }
+        try {
+            Assert-Equal 2 $s.Filter.Matched
+            Assert-Equal @(0) ([Cwl.FilterEngine]::View($s.Load, 'displayed'))
+            Assert-Equal @(1) ([Cwl.FilterEngine]::View($s.Load, 'excluded'))
+            $s.Config.search.expression = 'code:00'
+            $s.Config.exclude.rules = @(@{ value = 'req-A' })
+            Invoke-CwlFilter $s
+            Assert-Equal @(1) ([Cwl.FilterEngine]::View($s.Load, 'displayed'))
+        } finally { Close-CwlSession $s }
+    }
+    It 'メッセージ列がないファイルでは複数の列から組み立てた本文を検索する' {
+        $p = Write-TestFile (Join-Path $dir 'no-message.csv') "@timestamp,code,duration${n}2026-12-26T00:00:00Z,A1,25"
+        $s = Invoke-TestAnalysis $p @{ input = @{ mapping = @{ message = '' } }; search = @{ field = 'message'; pattern = 'code=A1 duration=25' } }
+        try { Assert-Equal 1 $s.Filter.Displayed } finally { Close-CwlSession $s }
+    }
+    It '実行記録でミリ秒未満の境界と 24 時を切り捨てない' {
+        $s = Invoke-TestAnalysis (Write-TestFile (Join-Path $dir 'time.csv') "@timestamp,@message${n}2026-12-26T01:00:00Z,INFO ok") @{ time = @{ start = '2026-12-26 10:00:00.1234567'; end = '2026-12-26'; timeOfDayStart = '10:00:00.0000001'; timeOfDayEnd = '24:00' } }
+        try {
+            $text = Get-CwlConditionText $s
+            Assert-Match '10:00:00\.1234567.*23:59:59\.9999999' $text.TimeRange
+            Assert-Match '10:00:00\.0000001.*24:00:00\.000' $text.TimeOfDay
+        } finally { Close-CwlSession $s }
+    }
+}
+Describe '全列の復元と一致数' {
+    It '連続する同じ列値、途中だけ違う値、同じバイト長のマルチバイト文字を区別する' {
+        $p = Write-TestFile (Join-Path $dir 'repeat.csv') "@timestamp,@message,code${n}1,INFO,ABC${n}2,INFO,ABC${n}3,INFO,ABD${n}4,INFO,あ${n}5,INFO,ABC"
+        $s = Invoke-TestAnalysis $p @{ input = @{ kind = 'log' }; search = @{ pattern = 'ABC' }; performance = @{ degreeOfParallelism = 1 } }
+        try {
+            Assert-Equal 3 $s.Filter.Terms[0].Occurrences
+            $s.Config.search.pattern = 'あ'
+            Invoke-CwlFilter $s
+            Assert-Equal @(3) ([Cwl.FilterEngine]::View($s.Load, 'displayed'))
+        } finally { Close-CwlSession $s }
+    }
+}
 Complete-Tests

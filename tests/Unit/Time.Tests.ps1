@@ -83,4 +83,31 @@ Describe '集計区間' {
         foreach ($d in @('2026-03-07T00:00:00Z', '2026-03-10T00:00:00Z'), @('2026-10-31T00:00:00Z', '2026-11-03T00:00:00Z')) { foreach ($i in [TimeSpan]::TicksPerHour, ([TimeSpan]::TicksPerDay)) { $s = [Cwl.TimeSeriesAnalyzer]::Create((Get-Ticks $d[0]), (Get-Ticks $d[1]), $i, 200, 10000, $ny); for ($k = 1; $k -lt $s.Buckets.Count; $k++) { Assert-Equal $s.Buckets[$k - 1].End $s.Buckets[$k].Start; Assert-True ($s.Buckets[$k].End -gt $s.Buckets[$k].Start) } } }
     }
 }
+Describe '日付だけの終了指定と日本語の日時' {
+    It '和暦・曜日・ドット区切りの終了日は当日の末尾まで含め、時刻を指定した場合は延長しない' {
+        $end = (Get-Ticks '2026-12-26T15:00:00Z') - 1
+        foreach ($d in '令和8年12月26日', '2026/12/26(土)', '2026.12.26') {
+            $s = New-CwlSession (Get-CwlConfig -Override @{ time = @{ end = $d; endInclusive = $false } })
+            $f = New-CwlFilterSpec $s
+            Assert-Equal $end $f.EndUtc $d
+            Assert-True $f.EndInclusive
+            Assert-Equal (Get-Ticks '2026-12-25T15:00:00Z') (ConvertTo-CwlTicks "$d 00:00:00" $jst -End)
+        }
+    }
+    It '最大日付も表示タイムゾーンの当日末尾まで含める' {
+        Assert-Equal ([DateTime]::MaxValue.Ticks) (ConvertTo-CwlTicks '9999-12-31' $utc -End)
+        Assert-Equal ([DateTime]::MaxValue.Ticks - 9 * [TimeSpan]::TicksPerHour) (ConvertTo-CwlTicks '9999-12-31' $jst -End)
+    }
+    It '日本語の全角数字を読み取り、不正な日は例外を出さず日時不明にする' {
+        Assert-Equal '2026-12-26T01:02:03.0000000' (Convert-Time '２０２６年１２月２６日 １時２分３秒').Iso
+        Assert-Equal 'Failed' (Convert-Time '２０２６年２月３１日').Kind
+    }
+}
+Describe '全角の時刻指定' {
+    It '時差・時刻・年月日を半角と同じ値に変換する' {
+        Assert-Equal 330 (Resolve-CwlTimeZone '+０５：３０').BaseUtcOffset.TotalMinutes
+        Assert-Equal (ConvertTo-CwlTimeOfDay '01:02:03.123') (ConvertTo-CwlTimeOfDay '０１：０２：０３.１２３')
+        Assert-Equal (ConvertTo-CwlTicks '2026-12-26' $jst -End) (ConvertTo-CwlTicks '２０２６１２２６' $jst -End)
+    }
+}
 Complete-Tests

@@ -243,4 +243,34 @@ Describe '入力パスの扱い' {
     It 'フォルダーの再帰は指定した場合だけ行い、同じファイルを二重に読まない' { $d = Join-Path $dir 'rec'; [void][IO.Directory]::CreateDirectory("$d\sub"); [void](Write-TestFile "$d\a.csv" 'x'); [void](Write-TestFile "$d\sub\b.csv" 'x'); Assert-Equal 1 (Resolve-CwlInputFiles -Path $d).Count; Assert-Equal 2 (Resolve-CwlInputFiles -Path $d, "$d\a.csv" -Recurse).Count }
     It '存在しないパスは、その場所を示すエラーにする' { Assert-Throws { Resolve-CwlInputFiles -Path (Join-Path $dir 'なし.csv') } 'なし\.csv' }
 }
+Describe 'マスキング規則の切り替え' {
+    It '利用者が大文字・小文字だけを変更した正規表現も再設定する' {
+        $p = Write-TestFile (Join-Path $dir 'masked.csv') "@timestamp,@message${n}2026-12-26T00:00:00Z,INFO abc"
+        $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true; customPatterns = @('ABC') } }
+        try {
+            Assert-Equal 'abc' (Get-CwlSessionMasker $s).Mask('abc')
+            $s.Config.masking.customPatterns = @('abc')
+            Assert-Match '^\[MASKED:' (Get-CwlSessionMasker $s).Mask('abc')
+        } finally { Close-CwlSession $s }
+    }
+    It '置換済みの印に似た入力も規則に従って伏せる' {
+        $masker = New-CwlMasker (Get-CwlConfig -Override @{ masking = @{ enabled = $true } })
+        $once = $masker.Mask('Cookie: [MASKED:example-data]')
+        Assert-Equal 'Cookie: [MASKED:COOKIE]' $once
+        Assert-Equal $once $masker.Mask($once)
+    }
+}
+Describe '実行記録に残すファイルのハッシュ' {
+    It 'Get-FileHash を利用できない処理用の実行空間でも SHA-256 の全桁を記録する' {
+        $p = Write-TestFile (Join-Path $dir '検証 [1].csv') "message${n}INFO hash"
+        $expected = [Cwl.FileProbe]::Full($p, $null).Sha256
+        $actual = & (Get-Module CwlAnalysis) {
+            param($Path)
+            function Get-FileHash { throw 'この実行空間では Get-FileHash を利用できません。' }
+            Get-CwlFileHash $Path
+        } $p
+        Assert-Equal 64 $actual.Length
+        Assert-Equal $expected $actual
+    }
+}
 Complete-Tests

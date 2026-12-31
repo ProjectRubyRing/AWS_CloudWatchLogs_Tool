@@ -4,16 +4,16 @@
 .PARAMETER Suite
   Unit / Integration / Excel / Gui / All。既定は All。
 .PARAMETER Parallel
-  同時に実行するプロセスの数。
+  同時に実行するプロセスの数 (1 以上)。
 .PARAMETER MaxExcel
-  そのうち、Excel を使うテストを同時に実行する数。
+  そのうち、Excel を使うテストを同時に実行する数 (1 以上)。
 .PARAMETER FailOnSkip
   未実施のテストがある場合も失敗として扱う。
 .NOTES
   Excel がない環境では、Excel のテストは「未実施」と表示する (成功には数えない)。
   終了コード: 0=失敗なし、1=失敗あり、2=未実施あり (-FailOnSkip 指定時)
 #>
-param([ValidateSet('Unit', 'Integration', 'Excel', 'Gui', 'All')][string[]]$Suite = @('All'), [int]$Parallel = 4, [int]$MaxExcel = 2, [string]$ResultPath, [switch]$FailOnSkip, [string]$Filter = '*')
+param([ValidateSet('Unit', 'Integration', 'Excel', 'Gui', 'All')][string[]]$Suite = @('All'), [ValidateRange(1, 2147483647)][int]$Parallel = 4, [ValidateRange(1, 2147483647)][int]$MaxExcel = 2, [string]$ResultPath, [switch]$FailOnSkip, [string]$Filter = '*')
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = if ([Text.Encoding]::Default.CodePage -eq 932 -and -not $env:GITHUB_ACTIONS) { [Text.Encoding]::Default } else { New-Object Text.UTF8Encoding $false } } catch { Write-Verbose $_.Exception.Message }
