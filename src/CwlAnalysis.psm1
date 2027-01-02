@@ -309,7 +309,8 @@ function Get-CwlConfig {
     <# 既定値に、設定ファイルと個別の上書きを重ねた設定を返す。 #>
     param([string]$Path, $Override, $Warnings)
     if ($null -eq $Warnings) { $Warnings = New-Object 'System.Collections.Generic.List[string]' }
-    $config = Copy-CwlValue (Read-CwlJson (Join-Path $script:ConfigDir 'default.json'))
+    # Parse は毎回新しい辞書・配列を作るため、既定値の再帰コピーは不要。
+    $config = Read-CwlJson (Join-Path $script:ConfigDir 'default.json')
     if ($Path) {
         $user = Read-CwlJson $Path
         if ($user -isnot [Collections.IDictionary]) { throw (New-Object Cwl.CwlException 'CONFIG', "設定ファイルの最上位は { } で囲んでください: $Path") }
@@ -820,7 +821,7 @@ function Test-CwlConditions {
     $before = $Session.Warnings.Count
     try {
         $spec = New-CwlFilterSpec $Session
-        [Cwl.FilterEngine]::CheckRules($spec.Excludes, (Get-CwlSessionColumns $Session), $Session.Rules)
+        if ($spec.ExcludesEnabled) { [Cwl.FilterEngine]::CheckRules($spec.Excludes, (Get-CwlSessionColumns $Session), $Session.Rules) }
         [void](New-CwlAnalysisOptions $Session)
     }
     finally {
@@ -1137,6 +1138,7 @@ function Format-CwlPercent {
 
 function Format-CwlDuration {
     param([Parameter(Mandatory)][double]$Seconds)
+    if ($Seconds -gt 0 -and $Seconds -lt 0.001) { return '1 ミリ秒未満' }
     if ($Seconds -lt 1) { return (Format-CwlNumber ($Seconds * 1000) '0') + ' ミリ秒' }
     if ($Seconds -lt 60) { return (Format-CwlNumber $Seconds '0.#') + ' 秒' }
     $t = [TimeSpan]::FromSeconds([Math]::Round($Seconds))
@@ -1152,7 +1154,11 @@ function Get-CwlEmptyResultText {
     param($Filter)
     if (-not $Filter.Valid) { return '分析できるログがありません。入力ファイルの形式と解析結果を確認してください。' }
     if (-not $Filter.InRange) { return '指定した日時・時間帯に一致するログはありません。期間とタイムゾーンの設定を確認してください。' }
-    if (-not $Filter.Matched) { return '検索条件に一致するログはありません。検索語と対象列を確認してください。' }
+    if (-not $Filter.Matched) {
+        $reason = '検索条件に一致するログはありません。検索語と対象列を確認してください。'
+        if (-not $Filter.Population) { $reason += "日時範囲内の $(Format-CwlCount $Filter.InRange) 件はすべて除外条件にも該当しています。" }
+        return $reason
+    }
     if ($null -eq $Filter.Spec.Search) { return "日時範囲内の $(Format-CwlCount $Filter.InRange) 件は、すべて除外条件に該当しました。" }
     return "検索条件に一致した $(Format-CwlCount $Filter.Matched) 件は、すべて除外条件に該当しました。"
 }
@@ -1178,16 +1184,19 @@ function Get-CwlFindings {
 
     # ---- 概要
     if ($a.Total -eq 0) {
-        if ($load.HasAggregates -and $load.ValidRecords -eq 0) { $overview.Add("集計済みの CSV を $(Format-CwlCount $load.AggregateRows) 行読み込みました。集計結果はファイル別のシートに掲載しています。個々のログがないため、ログ単位のエラー率や処理時間の P95 は算出できません。") }
+        if ($load.HasAggregates -and $load.ValidRecords -eq 0) { $overview.Add("集計済み CSV から $(Format-CwlCount $load.AggregateRows) 行読み込みました。各行は時間帯やグループごとの集計結果です。個々のログがないため、ログ単位のエラー率や処理時間の P95 は算出できません。") }
         else { $overview.Add((Get-CwlEmptyResultText $f)) }
     }
     else {
         $where = "入力 $(Format-CwlCount $load.Store.Files.Count) ファイル"
         if ($namedStreams -gt 0) { $where += "、ログストリーム $(Format-CwlCount $namedStreams) 本" }
-        $scope = if ($null -eq $f.Spec.Search) { '日時・重複・除外の条件を適用した後のログ' }
-        elseif ($a.Options.Target -eq 'displayed') { '検索に一致し、除外されなかったログ' }
-        else { '検索に一致しないログも含め、日時・重複・除外の条件を適用した後のログ' }
-        $overview.Add("$scope $(Format-CwlCount $a.Total) 件を集計しました ($where)。")
+        if ($a.Options.Target -eq 'displayed' -and $null -ne $f.Spec.Search) {
+            $overview.Add("検索に一致し、除外条件に該当しなかった $(Format-CwlCount $a.Total) 件だけを集計しました ($where)。")
+        }
+        else {
+            $scope = if ($null -ne $f.Spec.Search) { '検索条件に一致しないログも含めて、' } else { '' }
+            $overview.Add("${scope}日時範囲内で除外条件に該当しなかった $(Format-CwlCount $a.Total) 件を集計しました ($where)。")
+        }
         if ($a.HasTime -and $a.MinTicks -eq $a.MaxTicks) {
             $overview.Add("ログの記録時刻は $(& $short $a.MinTicks) です。")
         }
@@ -1200,15 +1209,19 @@ function Get-CwlFindings {
         }
         if ($load.HasAggregates) { $overview.Add("集計済み CSV の $(Format-CwlCount $load.AggregateRows) 行は、個々のログの件数やエラー率に含めていません。") }
         if ($a.NoTime) { $overview.Add("日時不明の $(Format-CwlCount $a.NoTime) 件は全体の件数に含め、時系列の集計からは除きました。") }
-        $overview.Add("ERROR 系 (ERROR / CRITICAL / FATAL) は $(Format-CwlCount $a.Error) 件 (集計対象の $(Format-CwlPercent $a.ErrorRate))、WARN 系 (WARN / WARNING) は $(Format-CwlCount $a.Warn) 件です。")
+        $overview.Add("集計対象 $(Format-CwlCount $a.Total) 件のうち、ERROR 系は $(Format-CwlCount $a.Error) 件 (エラー率 $(Format-CwlPercent $a.ErrorRate))、WARN 系は $(Format-CwlCount $a.Warn) 件です。")
         if ($null -ne $f.Spec.Search) {
             if (-not $f.Displayed) { $overview.Add((Get-CwlEmptyResultText $f)) }
-            else { $overview.Add("検索に一致した $(Format-CwlCount $f.Matched) 件から $(Format-CwlCount $f.Excluded) 件を除外し、残りの $(Format-CwlCount $f.Displayed) 件を表示対象としました。") }
+            elseif ($f.Excluded) { $overview.Add("検索に一致した $(Format-CwlCount $f.Matched) 件のうち、$(Format-CwlCount $f.Excluded) 件を除外しました。一覧の表示対象は $(Format-CwlCount $f.Displayed) 件です。") }
+            else { $overview.Add("検索に一致した $(Format-CwlCount $f.Displayed) 件すべてが一覧の表示対象です。") }
         }
-        elseif ($f.ExcludeHits -gt 0) { $overview.Add("除外条件に該当した $(Format-CwlCount $f.ExcludeHits) 件は集計に含めていません。") }
+        if ($f.ExcludeHits -gt $f.Excluded) {
+            $overview.Add("除外条件に該当したのは合計 $(Format-CwlCount $f.ExcludeHits) 件です。このうち検索に一致しなかった $(Format-CwlCount ($f.ExcludeHits - $f.Excluded)) 件は「検索不一致」に数え、「除外件数」には含めていません。")
+        }
+        elseif ($null -eq $f.Spec.Search -and $f.ExcludeHits) { $overview.Add("除外条件に該当した $(Format-CwlCount $f.ExcludeHits) 件は集計から除きました。") }
         if ($a.ErrorEvents -gt 0) {
-            $kindText = if ($a.UnclassifiedErrors -gt 0) { "$(Format-CwlCount $a.ErrorKinds) 種類超" } else { "$(Format-CwlCount $a.ErrorKinds) 種類" }
-            $overview.Add("エラー・例外の分類対象は $(Format-CwlCount $a.ErrorEvents) 件 ($kindText) です。ERROR 系に加え、スタックトレースがあるログや、例外クラス名を含む WARN 系・レベル不明のログも対象に含めています。")
+            $kindText = if ($a.UnclassifiedErrors -gt 0) { "$(Format-CwlCount $a.ErrorKinds) 種類まで分類し、$(Format-CwlCount $a.UnclassifiedErrors) 件は未分類" } else { "$(Format-CwlCount $a.ErrorKinds) 種類" }
+            $overview.Add("エラー・例外の分類対象は $(Format-CwlCount $a.ErrorEvents) 件 ($kindText) です。ERROR 系に加え、スタックトレースがあるログや、例外クラス名を含む WARN 系・レベル不明のログも対象です。")
         }
         else { $overview.Add('エラー・例外の分類条件に該当するログはありませんでした。') }
     }
@@ -1229,7 +1242,7 @@ function Get-CwlFindings {
         $p = $a.Series.PeakError
         $avg = $a.Series.TotalErrors / [Math]::Max([int]1, $a.Series.Buckets.Count)
         $average = if ($avg -lt 0.05) { '0.1 件未満' } else { "$(Format-CwlNumber $avg '0.0') 件" }
-        $obs.Add("ERROR 系が最も多い時間帯は $(& $span $p.Start $p.End) で、$(Format-CwlCount $p.Error) 件を記録しました。ログがない区間も含め、1 区間 ($($a.Series.IntervalLabel)) あたりの平均は ${average}です。")
+        $obs.Add("ERROR 系が最も多い時間帯は $(& $span $p.Start $p.End) (終了時刻を含まない) で、$(Format-CwlCount $p.Error) 件でした。ログがない区間も含め、1 区間 ($($a.Series.IntervalLabel)) あたりの平均は ${average}です。")
     }
     $biased = @($a.Tasks | Where-Object { $a.Tasks.Count -ge 2 -and $_.Error -ge 10 -and $null -ne $_.Bias -and $_.Bias -ge 1.5 })
     foreach ($t in ($biased | Select-Object -First 2)) { $obs.Add("タスク $($t.Name) に ERROR 系の $(Format-CwlPercent $t.ErrorShare) が集中しています (ログ件数の構成比は $(Format-CwlPercent $t.LogShare)、偏り倍率 $(Format-CwlNumber $t.Bias '0.0') 倍)。") }
@@ -2203,11 +2216,11 @@ function Add-CwlSummarySheet {
     $cards = @(
         @('総ログ件数', [double]$s.Load.TotalRecords, '#,##0', "有効 $(Format-CwlCount $s.Load.ValidRecords) / 解析不能 $(Format-CwlCount $s.Load.ErrorRecords)"),
         @('検索一致件数', [double]$f.Matched, '#,##0', $(if ($null -eq $f.Spec.Search) { '検索条件の指定なし (範囲内の全件)' } else { "日時範囲内の $(Format-CwlPercent $f.MatchRate)" })),
-        @('表示対象件数', [double]$f.Displayed, '#,##0', '検索一致 − 除外'),
-        @('除外件数', [double]$f.Excluded, '#,##0', "検索一致分のみ (除外条件への該当総数 $(Format-CwlCount $f.ExcludeHits) 件)"),
+        @('表示対象件数', [double]$f.Displayed, '#,##0', '検索一致件数から除外件数を引いた数'),
+        @('除外件数', [double]$f.Excluded, '#,##0', "検索一致分のみ (全体で $(Format-CwlCount $f.ExcludeHits) 件が該当)"),
         @('ERROR 件数', [double]$a.Error, '#,##0', 'ERROR + CRITICAL + FATAL'),
         @('WARN 件数', [double]$a.Warn, '#,##0', 'WARN + WARNING'),
-        @('エラー率', $(if ($null -ne $a.ErrorRate) { [double]$a.ErrorRate } else { $na }), '0.00%', "ERROR 系の件数 ÷ 集計対象 $(Format-CwlCount $a.Total) 件"),
+        @('エラー率', $(if ($null -ne $a.ErrorRate) { [double]$a.ErrorRate } else { $na }), '0.00%', $(if ($a.Total) { "ERROR 系の件数 ÷ 集計対象 $(Format-CwlCount $a.Total) 件" } else { '集計対象のログがありません' })),
         @('解析エラー件数', [double]$s.Load.ErrorRecords, '#,##0', "ほかに日時を解析できなかったログ $(Format-CwlCount $s.Load.TimestampFailures) 件"),
         @('対象ログストリーム数', $(if ($named) { [double]$named } else { $na }), '#,##0', $(if ($named) { '集計対象のログを持つストリーム' } else { '集計対象からストリームを識別できませんでした' })),
         @('対象 ECS タスク数', $(if ($a.Tasks.Count) { [double]$a.Tasks.Count } else { $na }), '#,##0', $(if ($a.Tasks.Count) { 'ストリーム名などから識別' } else { 'タスク ID を識別できませんでした' })),
@@ -2316,7 +2329,7 @@ function Add-CwlConditionSheet {
         $t = Add-CwlSheetTable $X $ws $row @((New-CwlColumn '対象列'), (New-CwlColumn '検索文字列・正規表現' 'wrap'), (New-CwlColumn '一致方法' 'center'), (New-CwlColumn '一致レコード数' 'int'), (New-CwlColumn '出現回数' 'int'), (New-CwlColumn '備考')) $rows -NoFilter -MaxLines 3 -WrapWidths @(, 44)
         $row = $t.Next
     }
-    $state = if (-not $f.Spec.ExcludesEnabled) { '除外条件は一時的に無効にされています。' } else { '複数の規則に該当したログは、先頭の規則を理由として 1 回だけ除外します。' }
+    $state = if (-not $f.Spec.ExcludesEnabled) { '除外条件は一時的に無効にされています。' } else { '該当件数は検索不一致も含みます。除外した件数は検索に一致したログだけを、最初に該当した規則で 1 回ずつ数えます。' }
     $row = Add-CwlSheetSection $X $ws $row '除外条件' $state
     if ($f.Spec.Excludes.Count -gt 0) {
         $rows = New-Object 'System.Collections.Generic.List[object]'
@@ -2368,7 +2381,7 @@ function Add-CwlConditionSheet {
 
 function Get-CwlLogColumns {
     <# 一覧に出力する列。前半 (Print=$true) を印刷範囲とし、残りは画面での絞り込みに使う。 #>
-    param($X, [string]$Key)
+    param($X, [string]$Key, [switch]$ForCsv)
     $list = New-Object 'System.Collections.Generic.List[object]'
     $add = { param($id, $name, $kind, $width, $print) $list.Add([pscustomobject]@{ Id = $id; Name = $name; Kind = $kind; Width = $width; Print = $print }) }
     & $add 'no' 'No.' 'id' 8 $true
@@ -2400,11 +2413,15 @@ function Get-CwlLogColumns {
     # 役割のない列 (独自のフィールド) も落とさずに出力する。
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $extra = 0
-    foreach ($f in $X.Load.Store.Files) {
+    :files foreach ($f in $X.Load.Store.Files) {
         if ($f.IsAggregated) { continue }
         foreach ($cl in $f.Format.Columns) {
-            if ($cl.Role -ne '' -or -not $seen.Add($cl.Name)) { continue }
-            if ($extra -ge 40) { $X.Notices.Add("独自の列が多いため、一覧には先頭の 40 列だけを出力しました。"); break }
+            if ($cl.Role -ne '' -or $seen.Contains($cl.Name)) { continue }
+            if (-not $ForCsv -and $extra -ge 40) {
+                $X.Notices.Add('独自の列は先頭の 40 列と設定で指定した列を掲載しました。すべての独自列は CSV 出力で確認できます。')
+                break files
+            }
+            [void]$seen.Add($cl.Name)
             & $add "col:$($cl.Name)" $cl.Name 'text' 18 $false
             $extra++
         }
@@ -2944,12 +2961,13 @@ function Add-CwlGuideSheet {
         @('表示対象件数', '検索一致件数 − 除外件数'),
         @('集計対象', $X.TargetLabel),
         @('ERROR 系 / WARN 系', 'ERROR 系 = ERROR・CRITICAL・FATAL。WARN 系 = WARN・WARNING。レベルを判定できないログは UNKNOWN とし、どちらにも含めません。'),
-        @('エラー率', 'ERROR 系の件数 ÷ 集計対象の件数。ログの件数に対する割合であり、リクエストの失敗率ではありません。'),
+        @('エラー率', '集計対象のログのうち、ERROR 系が占める割合です。1 回のリクエストで複数のログが出るため、リクエストの失敗率とは異なります。'),
         @('偏り倍率', 'ERROR 系の構成比 ÷ ログ件数の構成比。1 を超えるほど、ログ量の割にエラーが多いことを示します。'),
+        @('P95 の読み方', '処理時間を短い順に並べたとき、全体の 95% の位置にある値です。平均値と併せて見ると、時間のかかる処理の傾向を把握できます。'),
         @('パーセンタイル', $(if ($X.A.Options.Percentile -eq [Cwl.PercentileMethod]::Inclusive) { '測定値を小さい順に並べ、順位 p × (n − 1) の位置を線形補間で求めた値です (Excel の PERCENTILE.INC と同じ)。' } else { '測定値を小さい順に並べ、ceil(p × n) 番目の値です (最近順位法)。' })),
         @('標準偏差', '標本標準偏差 (n − 1 で割る)。2 件未満の場合は算出できません。'),
         @('最も下層の Caused by', 'スタックトレースの Caused by の連鎖で最後に現れた例外。原因調査の手掛かりになりますが、根本原因とは限りません。'),
-        @('異常候補', '統計的な条件に該当した時間帯や偏り。障害を意味するものではなく、確認の優先順位を付けるための情報です。'),
+        @('異常候補', '設定した閾値や統計的な基準に該当した時間帯・偏りです。前後のログやサービスの稼働状況と照らし合わせて、影響の有無を確認してください。'),
         @('途絶候補', 'ログが一定時間観測されなかった期間。収集対象の範囲、出力頻度、転送遅延の影響も考えられます。')) 34
     $row++
     $row = Add-CwlSheetSection $X $ws $row '表示のための加工'
@@ -2985,11 +3003,11 @@ function Add-CwlAggregateSheets {
     $files = @($X.Load.Store.Files | Where-Object { $_.IsAggregated -and $null -ne $_.Aggregate })
     foreach ($f in ($files | Select-Object -First 20)) {
         $no++
-        $ag = $f.Aggregate; $n = $ag.Columns.Length; $shown = [Math]::Min($n, 40)
+        $ag = $f.Aggregate.ForOutput($X.Masker, $X.Session.Progress); $n = $ag.Columns.Length; $shown = [Math]::Min($n, 40)
         $name = '18_集計結果_{0}' -f $no
         $w = @(26, 18, 18, 18, 18, 18, 62) + @(for ($i = 7; $i -lt $shown; $i++) { 18 })   # 7 列目は「補足」の文章が入る
-        $ws = Add-CwlReportSheet $X '' "集計結果 CSV: $($X.Rows.Mask($f.Name))" $w '1 行は集計済みの 1 区間であり、ログ 1 件ではありません。元の測定値がないため、全体の平均やパーセンタイルは算出しません。' $name -Subtitle "CSV の内容 ($(Format-CwlCount $ag.Rows.Count) 行)"
-        $row = Add-CwlSheetSection $X $ws 5 '列の意味と、全体の値' '件数の合計や最大値など、区間別の値から正しく求められる指標だけを再集計しています。'
+        $ws = Add-CwlReportSheet $X '' "集計結果 CSV: $($X.Rows.Mask($f.Name))" $w '各行は時間帯やグループごとの集計結果です。元の測定値がないため、全体の平均やパーセンタイルは算出しません。' $name -Subtitle "CSV の内容 ($(Format-CwlCount $ag.Rows.Count) 行)"
+        $row = Add-CwlSheetSection $X $ws 5 '列ごとの集計方法と結果' '全体の値は、すべての行で数値を確認でき、再集計できる列だけに表示します。最小・最大の欄は読み取れた数値の範囲です。'
         $rows = New-Object 'System.Collections.Generic.List[object]'
         foreach ($s in $ag.Summary) { $rows.Add(@($X.Rows.Cell($s.Name), $s.KindLabel, $(if ($null -ne $s.Total) { [double]$s.Total } else { $null }), $s.TotalLabel, $(if ($null -ne $s.Min) { [double]$s.Min } else { $null }), $(if ($null -ne $s.Max) { [double]$s.Max } else { $null }), $s.Note)) }
         if ($rows.Count) { $t = Add-CwlTable $c $ws $row 2 @((New-CwlColumn '列名'), (New-CwlColumn '意味'), (New-CwlColumn '全体の値' 'num3'), (New-CwlColumn '全体の値の種類' 'center'), (New-CwlColumn '区間の最小' 'num3'), (New-CwlColumn '区間の最大' 'num3'), (New-CwlColumn '補足')) (New-CwlMatrix $rows 7) -NoFilter; $row = $t.Next }
@@ -3015,10 +3033,7 @@ function Add-CwlAggregateSheets {
         }
         $row = Add-CwlSheetSection $X $ws $row 'CSV の内容' $(if ($n -gt $shown) { "列が多いため、先頭の $shown 列を掲載しています (全 $n 列)。" } else { '' })
         $cols = @(); for ($i = 0; $i -lt $shown; $i++) { $cols += New-CwlColumn $X.Rows.Mask($ag.Columns[$i].Name) $(if ($i -eq $ag.TimeColumn) { 'datesec' } elseif ($ag.Columns[$i].AggKind -eq 'key') { 'text' } else { 'num3' }) }
-        $provider = { param($at, $cnt)
-            $m = New-Object 'object[,]' $cnt, $shown
-            for ($i = 0; $i -lt $cnt; $i++) { $r = $ag.Rows[$at + $i]; for ($k = 0; $k -lt $shown; $k++) { $v = 0.0; if ($k -eq $ag.TimeColumn -and $ag.Ticks[$at + $i] -ne [long]::MinValue) { $m[$i, $k] = $X.Clock.ToLocal($ag.Ticks[$at + $i]).ToOADate() } elseif ($cols[$k].Kind -eq 'num3' -and [Cwl.AggregateTable]::TryNumber($r[$k], [ref]$v)) { $m[$i, $k] = $v } else { $m[$i, $k] = $X.Rows.CellOf($ag.Columns[$k].Name, $r[$k]) } } }
-            , $m }.GetNewClosure()
+        $provider = { param($at, $cnt) , $X.Rows.AggregateRows($ag, $at, $cnt, $shown) }.GetNewClosure()
         $rowsOut = [Math]::Min($ag.Rows.Count, 200000)
         $t = Add-CwlTable $c $ws $row 2 $cols -RowProvider $provider -RowCount $rowsOut -ChunkSize 2000
         if ($ag.Rows.Count -gt $rowsOut) { $X.Notices.Add("$($X.Rows.Mask($f.Name)): 集計結果の行数が多いため、先頭の $(Format-CwlCount $rowsOut) 行だけを掲載しました。") }
@@ -3037,6 +3052,12 @@ function Get-CwlOutputPath {
     param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)][string]$Directory)
     $name = [string]$Session.Config.excel.fileName
     if ([string]::IsNullOrWhiteSpace($name)) { $name = 'CloudWatchLogs分析_{0}.xlsx' -f $Session.StartedAt.ToString('yyyyMMdd_HHmmss') }
+    elseif ($Session.Config.masking.enabled) {
+        # CSV と実行記録にも使う名前なので、拡張子を除いたうえで本文と同じ規則を適用する。
+        $stem = $name -replace '\.xlsx$', ''
+        $masked = (Get-CwlSessionMasker $Session).Mask($stem)
+        if ($masked -cne $stem) { $name = $masked.Replace('[', '(').Replace(']', ')') + '.xlsx' }
+    }
     if (-not $name.EndsWith('.xlsx', [StringComparison]::OrdinalIgnoreCase)) { $name += '.xlsx' }
     foreach ($ch in [IO.Path]::GetInvalidFileNameChars()) { $name = $name.Replace([string]$ch, '_') }
     [void](New-Item -ItemType Directory -Path $Directory -Force -ErrorAction Stop)
@@ -3161,8 +3182,9 @@ function Export-CwlExcel {
     }
     $x.HeaderText = $x.Rows.Mask($x.Title)
     if ($null -ne $a.ChartSeries) { $x.ChartNote = "$periodOnly / $($a.ChartSeries.IntervalLabel)ごと" }
-    $x.TargetLabel = if ($a.Options.Target -eq 'displayed') { "検索・除外の条件を適用した後の表示対象 ($(Format-CwlCount $a.Total) 件)" } else { "重複・日時・除外の条件を適用した母集団 ($(Format-CwlCount $a.Total) 件。検索に一致しないログも含む)" }
-    $x.TargetNote = "集計対象: $($x.TargetLabel)。"
+    $x.TargetLabel = if ($a.Options.Target -eq 'displayed') { "表示対象の $(Format-CwlCount $a.Total) 件 (検索一致件数から除外件数を引いた数)" }
+    else { "日時範囲内の $(Format-CwlCount $Session.Filter.InRange) 件から除外条件に該当した $(Format-CwlCount $Session.Filter.ExcludeHits) 件を除いた $(Format-CwlCount $a.Total) 件 (検索条件にかかわらず集計)" }
+    $x.TargetNote = "集計対象は $($x.TargetLabel) です。"
     $outputs = New-Object 'System.Collections.Generic.List[string]'; $excelPid = 0
     $progress = $Session.Progress
     $progress.Begin('Excel の起動', 0)
@@ -3289,7 +3311,7 @@ function Export-CwlCsv {
     }
     try {
         $x = [pscustomobject]@{ Load = $Session.Load; A = $Session.Analysis; Session = $Session; Notices = (New-Object 'System.Collections.Generic.List[string]') }
-        $cols = Get-CwlLogColumns $x $Key
+        $cols = Get-CwlLogColumns $x $Key -ForCsv
         $dir = Split-Path -Parent $BasePath; $base = [IO.Path]::GetFileNameWithoutExtension($BasePath)
         $out = Join-Path $dir "$($base)_$($script:SheetNames[$Key]).csv"
         for ($i = 2; (Test-Path -LiteralPath $out) -and $i -lt 10000; $i++) { $out = Join-Path $dir "$($base)_$($script:SheetNames[$Key]) ($i).csv" }

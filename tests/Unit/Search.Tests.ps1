@@ -44,6 +44,23 @@ Describe '検索条件' {
         Assert-Equal @(8, 9) @(Find-Logs @{ expression = 'duration > 700' }); Assert-Equal @(0, 3, 4, 6, 7) @(Find-Logs @{ expression = 'level >= WARN' }); Assert-Equal @(4) @(Find-Logs @{ expression = '[code] = C4' }); Assert-Equal @(9) @(Find-Logs @{ expression = 'duration >700 AND NOT (code = C8)' })
         Assert-Throws { Find-Logs @{ expression = 'nothing >= 5' } } '列名または項目名がありません'; Assert-Throws { Find-Logs @{ expression = 'duration > AND x' } } '値がありません'; Assert-Equal 0 @(Find-Logs @{ expression = '">="' }).Count
     }
+    It '読み込み前にも演算子の前後に空白を入れた CSV 列の検索・除外条件を受け付ける' {
+        $x = New-CwlSession (Get-CwlConfig -Override @{ search = @{ expression = 'duration > 700' }; exclude = @{ rules = @(@{ type = 'expression'; value = 'code = C8' }) } })
+        $x.Rules = $base.Rules
+        Test-CwlConditions $x
+        $x.Load = $base.Load
+        Invoke-CwlFilter $x
+        Assert-Equal 2 $x.Filter.Matched
+        Assert-Equal 1 $x.Filter.Excluded
+        Assert-Equal @(9) ([Cwl.FilterEngine]::View($x.Load, 'displayed'))
+    }
+    It '一時的に無効にした除外条件は読み込み前の正規表現の検査でも無視する' {
+        $x = New-CwlSession (Get-CwlConfig -Override @{ exclude = @{ enabled = $false; rules = @(@{ type = 'regex'; value = '(' }) } })
+        $x.Rules = $base.Rules
+        Test-CwlConditions $x
+        $x.Config.exclude.enabled = $true
+        Assert-Throws { Test-CwlConditions $x } '正規表現'
+    }
     It '単純検索でも指定した列が存在しなければエラーにする' {
         Assert-Throws { Find-Logs @{ pattern = 'ERROR'; field = 'nothing' } } 'nothing.*見つかりません'
     }

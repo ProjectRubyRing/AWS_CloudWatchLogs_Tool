@@ -41,6 +41,34 @@ Describe 'マスキング' {
             $all = ($t -join '|') + $cond.Search + [Cwl.JsonTree]::Write((New-CwlManifest $s)); Assert-True (-not $all.Contains($sid)) $all; Assert-True (-not $all.Contains('p@ss')) $all; Assert-Match 'memo' $all
         } finally { Close-CwlSession $s }
     }
+    It '集計結果の機密値を数値変換前に伏せ、明細・再集計・グラフのいずれにも残さない' {
+        $p = Write-TestFile (Join-Path $dir 'aggregate.csv') "bin(5m),count(*),password,accountId,note${n}2026-12-26 01:00:00,2,73925861,00074,=1+1${n}2026-12-26 01:05:00,98765,82409153,00075,ok"
+        $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true; customPatterns = @('^98765$') } }
+        try {
+            $m = Get-CwlSessionMasker $s
+            $ag = $s.Load.Store.Files[0].Aggregate
+            $safe = $ag.ForOutput($m, $s.Progress)
+            Assert-Equal 2 $safe.TimeOrder().Length
+            Assert-Equal $null $safe.Summary[0].Total
+            Assert-Close 2 $safe.Summary[0].Max
+            Assert-Equal 0 $safe.Summary[1].Numeric
+            Assert-Equal $null $safe.Summary[1].Min
+            Assert-Equal '73925861' $ag.Rows[0][2]
+            Assert-Close 98767 $ag.Summary[0].Total
+            $rows = New-Object Cwl.RowSource $s.Load, $s.Filter, (New-Object Cwl.DisplayClock $s.DisplayZone), $m, 32000, 'x'
+            try {
+                $a = $rows.AggregateRows($safe, 0, 2, 5)
+                Assert-True ($a[0, 0] -is [double])
+                Assert-Close 2 $a[0, 1]
+                Assert-Equal '00074' $a[0, 3]
+                Assert-Equal "'=1+1" $a[0, 4]
+                Assert-True ((@($a) -join '|') -notmatch '73925861|82409153|98765')
+                Assert-Equal 'ok' ($rows.AggregateRows($safe, 1, 1, 5))[0, 4]
+            } finally { $rows.Dispose() }
+            $s.Progress.Cancel()
+            Assert-Throws { $ag.ForOutput($m, $s.Progress) }
+        } finally { Close-CwlSession $s }
+    }
     It '機密列の値に空白があっても、合成した本文やエラーの抜粋に一部を残さない' {
         $p = Write-TestFile (Join-Path $dir 'composite.csv') "@timestamp,level,password,note${n}2026-12-26 12:00:00,ERROR,alpha beta gamma,public"
         $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true } }
@@ -59,6 +87,21 @@ Describe 'マスキング' {
                 Assert-Match 'MASKED' $excel[0, 1]
                 Assert-True (("$text $($excel[0, 0]) $summary") -notmatch 'alpha|beta|gamma')
                 Assert-Match 'alpha beta gamma' $rows.Record(0).Message
+            } finally { $rows.Dispose() }
+        } finally { Close-CwlSession $s }
+    }
+    It '連番の付いた同名の機密列は、合成した本文・追加列・検索条件のすべてで伏せる' {
+        $p = Write-TestFile (Join-Path $dir 'duplicate-column.csv') "@timestamp,level,sessionId,sessionId,note${n}2026-12-26 12:00:00,ERROR,first-example,second-example,public"
+        $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true }; search = @{ field = 'sessionId (2)'; pattern = 'no-match-example' } }
+        try {
+            $masker = Get-CwlSessionMasker $s
+            $rows = New-Object Cwl.RowSource $s.Load, $s.Filter, (New-Object Cwl.DisplayClock $s.DisplayZone), $masker, 32000, 'x'
+            try {
+                $excel = $rows.Rows([int[]]@(0), 0, 1, [string[]]@('message', 'col:sessionId (2)'), 1)
+                Assert-Match 'note=public' $excel[0, 0]
+                Assert-True ($excel[0, 0] -notmatch 'second-example')
+                Assert-Match 'MASKED:SESSION' $excel[0, 1]
+                Assert-Match 'MASKED:SESSION' (Get-CwlConditionText $s).Search
             } finally { $rows.Dispose() }
         } finally { Close-CwlSession $s }
     }
@@ -81,6 +124,21 @@ Describe '数式・制御文字への対策' {
             $header = Get-Content -LiteralPath $f -Encoding UTF8 -TotalCount 1
             Assert-Match "'=1\+2" $header
             Assert-True (-not $header.Contains('192.0.2.2'))
+        } finally { Close-CwlSession $s }
+    }
+    It '独自列が 40 列を超えても CSV に全列を残し、ファイルごとの列順とマスキングを守る' {
+        $keys = (1..41 | ForEach-Object { "field$_" }) -join ','
+        $values = (1..41) -join ','
+        $p = Write-TestFile (Join-Path $dir 'wide1.csv') "@timestamp,@message,password,$keys${n}2026-12-26 01:00:00,INFO a,810123,$values"
+        $q = Write-TestFile (Join-Path $dir 'wide2.csv') "@timestamp,@message,field41,password${n}2026-12-26 01:00:01,INFO b,last,910123"
+        $s = Invoke-TestAnalysis @($p, $q) @{ masking = @{ enabled = $true } }
+        try {
+            $f = Export-CwlCsv -Session $s -Rows $null -Key 'matched' -Seqs @(0, 1) -BasePath (Join-Path $dir 'wide.xlsx')
+            $data = @(Import-Csv -LiteralPath $f -Encoding UTF8)
+            Assert-Equal '41' $data[0].field41
+            Assert-Equal '' $data[1].field1
+            Assert-Equal 'last' $data[1].field41
+            Assert-True ([IO.File]::ReadAllText($f) -notmatch '810123|910123')
         } finally { Close-CwlSession $s }
     }
     It 'CSV の出力をキャンセルしても不完全なファイルを残さない' {
@@ -244,6 +302,18 @@ Describe '入力パスの扱い' {
     It '存在しないパスは、その場所を示すエラーにする' { Assert-Throws { Resolve-CwlInputFiles -Path (Join-Path $dir 'なし.csv') } 'なし\.csv' }
 }
 Describe 'マスキング規則の切り替え' {
+    It '利用者が指定した出力ファイル名にもマスキングを適用し、同名のファイルを上書きしない' {
+        $s = New-CwlSession (Get-CwlConfig -Override @{ excel = @{ fileName = 'report-EMP-578965.xlsx' }; masking = @{ enabled = $true; customPatterns = @('EMP-\d+') } })
+        try {
+            $first = Get-CwlOutputPath $s $dir
+            Assert-True ($first -notmatch 'EMP-578965')
+            Assert-Match 'report-.*\.xlsx$' $first
+            [void](Write-TestFile $first 'test')
+            Assert-Match ' \(2\)\.xlsx$' (Get-CwlOutputPath $s $dir)
+            $s.Config.masking.enabled = $false
+            Assert-Equal 'report-EMP-578965.xlsx' ([IO.Path]::GetFileName((Get-CwlOutputPath $s $dir)))
+        } finally { Close-CwlSession $s }
+    }
     It '利用者が大文字・小文字だけを変更した正規表現も再設定する' {
         $p = Write-TestFile (Join-Path $dir 'masked.csv') "@timestamp,@message${n}2026-12-26T00:00:00Z,INFO abc"
         $s = Invoke-TestAnalysis $p @{ masking = @{ enabled = $true; customPatterns = @('ABC') } }

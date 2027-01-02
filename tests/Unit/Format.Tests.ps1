@@ -71,6 +71,29 @@ Describe '列の割り当ての変更' {
 }
 
 Describe '集計結果の再集計の制限' {
+    It 'accountId や discount を件数列と取り違えて個々のログを集計対象から外さない' {
+        $f = Get-Format "timestamp,accountId,discount${n}2026-12-26 01:00:00,123456789012,5"
+        Assert-True (-not $f.IsAggregated)
+        $f = Get-Format "bin(5m),accountId,errorCount${n}2026-12-26 01:00:00,123456789012,5"
+        Assert-Equal @('timebin', 'key', 'count') @($f.Columns | ForEach-Object { $_.AggKind })
+        Assert-Equal 'count' ([Cwl.CsvFormatDetector]::ClassifyAggregate('accountCount'))
+        Assert-Equal '' ([Cwl.CsvFormatDetector]::ClassifyAggregate('countryCode'))
+        Assert-Equal 'count' ([Cwl.CsvFormatDetector]::ClassifyAggregate('countRequests'))
+    }
+    It '数値の欠けた集計列では一部の値を全体の合計や最大値として報告しない' {
+        $p = Write-TestFile (Join-Path $dir 'missing.csv') "bin(5m),errorCount,maxDuration,minDuration,sum(bytes)${n}2026-12-26 01:00:00,15,200,4,30${n}2026-12-26 01:05:00,,x,,20"
+        $s = Invoke-TestAnalysis $p
+        try {
+            $c = $s.Load.Store.Files[0].Aggregate.Summary
+            foreach ($i in 0..2) {
+                Assert-Equal $null $c[$i].Total
+                Assert-Equal '算出不可' $c[$i].TotalLabel
+                Assert-Match '1 行' $c[$i].Note
+            }
+            Assert-Equal 200 $c[1].Max
+            Assert-Equal 50 $c[3].Total
+        } finally { Close-CwlSession $s }
+    }
     It 'グラフは日時不明の行を除外し、同時刻の値は入力順を保つ' {
         $ag = New-Object Cwl.AggregateTable
         $ag.Ticks.Add([long]::MinValue); $ag.Ticks.Add([long]::MinValue)

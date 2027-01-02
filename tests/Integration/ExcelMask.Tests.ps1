@@ -7,7 +7,8 @@ $secrets = '192.0.2.77', 'taro.yamada@example.co.jp', 'dG9wc2VjcmV0dG9rZW4', 'A1
 $msg = @("ERROR login failed for $($secrets[1]) from $($secrets[0])", "ERROR java.lang.IllegalStateException: token $($secrets[0])${n}`tat a.B.c(B.java:1)${n}Caused by: java.io.IOException: Authorization: Bearer $($secrets[2])", "WARN JSESSIONID=$($secrets[3]) expired", "ERROR key $($secrets[4]) password=$($secrets[5])", "INFO user $($secrets[6]) traceId=1-5759e988-bd862e3fe1be46a994272793 $($secrets[7])", "=ERROR $($secrets[0])")
 $rows = @(0..299 | ForEach-Object { '2026-12-26 01:{0:00}:{1:00}.000,"{2}",app-{3}/{4}' -f [Math]::Floor($_ / 60), ($_ % 60), $msg[$_ % 6].Replace('"', '""'), $secrets[0], $secrets[6] })
 [void](Write-TestFile (Join-Path $dir "log_$($secrets[6]).csv") ("@timestamp,@message,@logStream${n}" + ($rows -join $n) + "${n}bad record $($secrets[1])"))
-[void](Write-TestFile (Join-Path $dir 'agg.csv') "bin(5m),count(*),clientIp${n}2026-12-26 01:00:00,3,$($secrets[0])")
+$secrets += '73925861'
+[void](Write-TestFile (Join-Path $dir 'agg.csv') "bin(5m),count(*),clientIp,password${n}2026-12-26 01:00:00,3,$($secrets[0]),73925861${n}2026-12-26 01:05:00,4,$($secrets[0]),73925861")
 $out = Join-Path $dir 'out'; $logs = Join-Path $dir 'logs'
 $c = Get-CwlConfig -Override @{ masking = @{ enabled = $true; numbered = $true; customPatterns = @('EMP-\d+') }; search = @{ expression = "ERROR OR ""$($secrets[0])""" }; exclude = @{ rules = @(@{ field = 'message'; value = $secrets[6] }) }; correlation = @{ ids = @('1-5759e988-bd862e3fe1be46a994272793') }; csv = @{ displayed = $true; excluded = $true }; report = @{ title = "調査 $($secrets[1])" }; excel = @{ sheets = @{ guide = 'omit'; streams = 'show' } } }
 $code = Invoke-CwlCli -Config $c -InputPath @($dir) -OutputPath $out -LogDirectory $logs -Quiet

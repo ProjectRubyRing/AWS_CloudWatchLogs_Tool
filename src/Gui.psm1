@@ -525,7 +525,7 @@ function Start-UiAnalysis {
     if ($u.Files.Count -eq 0) { [void](Show-UiMessage '分析する CSV ファイルを追加してください。'); return }
     $c = Read-UiConfig; if ($null -eq $c) { return }
     $zoneKey = "$($c.input.timeZone)|$($c.input.fieldCountPolicy)|$($c.input.encoding)|$($c.input.delimiter)|$($c.input.hasHeader)|$($c.input.kind)|$($c.input.epochUnit)|$($c.input.timestampFormat)|$($c.input.maxRecordChars)|$($c.input.labelBy)"
-    $needLoad = $u.NeedLoad -or $null -eq $u.Session -or $null -eq $u.Session.Load -or $u.LoadedZone -ne $zoneKey
+    $needLoad = $u.NeedLoad -or $null -eq $u.Session -or $null -eq $u.Session.Load -or $u.LoadedZone -cne $zoneKey
     $old = $u.Session
     $s = New-CwlSession $c $u.Progress
     if (-not $needLoad) { $s.Rules = $old.Rules; $s.Load = $old.Load; $s.LoadSeconds = $old.LoadSeconds; $s.InputZone = $old.InputZone; $s.InputZoneAssumed = $old.InputZoneAssumed; $old = $null }
@@ -618,7 +618,10 @@ function Update-UiView {
     <# 一覧に表示するログを切り替える。 #>
     $u = $script:ui; $s = $u.Session
     if ($null -eq $s -or $null -eq $s.Load -or $null -eq $s.Filter) { $u.Grid.Bind($null, $null, $null, [TimeZoneInfo]::Utc); $u.CountLabel.Text = ''; Show-UiDetail; return }
-    $view = [Cwl.FilterEngine]::View($s.Load, $script:Views[[string]$u.ViewBox.SelectedItem])
+    $kind = $script:Views[[string]$u.ViewBox.SelectedItem]
+    if ($kind -eq 'population' -and $null -ne $s.Analysis) { $view = $s.Analysis.Target }
+    elseif ($kind -eq 'errors' -and $null -ne $s.Analysis) { $view = $s.Analysis.ErrorRows() }
+    else { $view = [Cwl.FilterEngine]::View($s.Load, $kind) }
     $u.RelatedLabel.Text = ''; $u.BackButton.Visible = $false
     Set-UiGrid $view
 }
@@ -988,10 +991,10 @@ function New-UiResultPanel {
         $u = $script:ui
         if ($e.RowIndex -lt 0 -or $null -eq $u.Session -or $null -eq $u.Session.Load -or $null -ne $u.Job) { return }
         $seq = [int]$u.ErrorGrid.Rows[$e.RowIndex].Tag
-        $view = [Cwl.FilterEngine]::View($u.Session.Load, 'errors')
+        $view = $u.Session.Analysis.ErrorRows()
         $targetLabel = 'ERROR 系'
         if ([Array]::IndexOf($view, $seq) -lt 0) {
-            $view = [Cwl.FilterEngine]::View($u.Session.Load, 'population')
+            $view = $u.Session.Analysis.Target
             $targetLabel = '集計対象'
         }
         $u.Updating = $true

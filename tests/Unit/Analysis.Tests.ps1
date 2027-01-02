@@ -49,6 +49,12 @@ Describe '件数の集計' {
     It '検索条件は母集団に影響せず、設定で変更できる' {
         $q = @{ search = @{ pattern = 'ERROR' }; analysis = @{ intervalSeconds = 60 } }; $x = New-CwlSession (Get-CwlConfig -Override $q); $x.Rules = $s.Rules; $x.Load = $s.Load; Invoke-CwlFilter $x; Invoke-CwlAnalyze $x; Assert-Equal 600 $x.Analysis.Total
         $q.analysis.target = 'displayed'; $x = New-CwlSession (Get-CwlConfig -Override $q); $x.Rules = $s.Rules; $x.Load = $s.Load; Invoke-CwlFilter $x; Invoke-CwlAnalyze $x; Assert-Equal 60 $x.Analysis.Total; Assert-Close 1 $x.Analysis.ErrorRate
+        Assert-Equal $x.Analysis.Target $x.Analysis.ErrorRows()
+        $q.search.pattern = 'WARN'
+        $x = New-CwlSession (Get-CwlConfig -Override $q); $x.Rules = $s.Rules; $x.Load = $s.Load
+        Invoke-CwlFilter $x; Invoke-CwlAnalyze $x
+        Assert-Equal 60 $x.Analysis.Total
+        Assert-Equal 0 $x.Analysis.ErrorRows().Length
     }
     It '閾値を超えた件数と割合を算出し、読み込み直さずに変更できる' {
         $f = { param($t) $x = New-CwlSession (Get-CwlConfig -Override @{ metricThresholds = $t }); $x.Rules = $s.Rules; $x.Load = $s.Load; Invoke-CwlFilter $x; Invoke-CwlAnalyze $x; @($x.Analysis.Metrics | Where-Object { $_.All.Count -eq 480 })[0] }
@@ -107,6 +113,33 @@ Describe 'HTTP ステータス' {
 }
 
 Describe '重複' {
+    It '同じファイルでイベント ID の有無が混在しても別ファイルとの重複にしない' {
+        $p = Write-TestFile (Join-Path $dir 'mixed-id.csv') "timestamp,message,eventId${n}1798246800000,same,${n}1798246800000,same,E1${n}1798246800000,same,E2"
+        $s = Invoke-TestAnalysis $p @{ dedup = 'acrossFiles' }
+        try {
+            Assert-Equal 3 $s.Filter.Displayed
+            Assert-Equal 0 $s.Load.DuplicateAcrossFiles
+            Assert-Equal 1 $s.Load.RepeatInFile
+            $s.Config.dedup = 'all'; Invoke-CwlFilter $s
+            Assert-Equal @(1, 2) ([Cwl.FilterEngine]::View($s.Load, 'displayed'))
+        } finally { Close-CwlSession $s }
+    }
+    It '複数ファイルで ID の有無が混在したら異なる ID と最多件数の両方を保つ' {
+        $p = Write-TestFile (Join-Path $dir 'ids-a.csv') "timestamp,message,eventId${n}1798246800000,same,E1${n}1798246800000,same,${n}1798246800000,same,"
+        $q = Write-TestFile (Join-Path $dir 'ids-b.csv') "timestamp,message,eventId${n}1798246800000,same,E2${n}1798246800000,same,"
+        $s = Invoke-TestAnalysis @($p, $q) @{ dedup = 'acrossFiles' }
+        try {
+            Assert-Equal @(0, 1, 3) ([Cwl.FilterEngine]::View($s.Load, 'displayed'))
+            Assert-Equal 2 $s.Load.DuplicateAcrossFiles
+            $s.Config.dedup = 'all'; Invoke-CwlFilter $s
+            Assert-Equal @(0, 3) ([Cwl.FilterEngine]::View($s.Load, 'displayed'))
+        } finally { Close-CwlSession $s }
+    }
+    It '同じ文字列でも eventId と @ptr を同じ種類の識別子として扱わない' {
+        $p = Write-TestFile (Join-Path $dir 'id-type.csv') "timestamp,message,eventId,@ptr${n}1798246800000,first,abc,${n}1798246800001,second,,abc${n}1798246800001,second,,abc"
+        $s = Invoke-TestAnalysis $p @{ dedup = 'byId' }
+        try { Assert-Equal 1 $s.Load.DuplicateById; Assert-Equal @(0, 1) ([Cwl.FilterEngine]::View($s.Load, 'displayed')) } finally { Close-CwlSession $s }
+    }
     $row = '2026-12-26 01:00:00.000,"INFO a",s1'
     It '既定では検出だけを行い、除外しない' { $a = Write-TestFile (Join-Path $dir 'd1.csv') "@timestamp,@message,@logStream${n}$row${n}$row"; $s = Invoke-TestAnalysis $a; try { Assert-Equal 2 $s.Filter.Displayed; Assert-Equal 1 @([Cwl.FilterEngine]::View($s.Load, 'dupcandidate')).Count } finally { Close-CwlSession $s } }
     It '別ファイル間の一致と、同一ファイル内の繰り返しを区別して除外できる' {
@@ -123,6 +156,30 @@ Describe '重複' {
 }
 
 Describe '相関と異常の候補' {
+    It '同じ ID を重ねて指定しても同一レコードを二重計上せず、別の ID の関連付けも保つ' {
+        $p = Write-TestFile (Join-Path $dir 'focus.csv') "@timestamp,@message,requestId,correlationId${n}2026-12-26 01:00:00,ERROR one,req-1000,req-1000${n}2026-12-26 01:00:01,INFO two,req-1000,${n}2026-12-26 01:00:02,ERROR three,req-2000,"
+        $s = Invoke-TestAnalysis $p @{ correlation = @{ ids = @(' req-1000 ', 'req-1000') } }
+        try {
+            $groups = $s.Analysis.Correlations
+            Assert-Equal 2 $groups.Count
+            Assert-Equal 'req-1000' $groups[0].Value
+            Assert-Equal 2 $groups[0].Total
+            Assert-Equal 1 $groups[0].Errors
+            Assert-Equal 'req-2000' $groups[1].Value
+            Assert-Equal 1 $groups[1].Total
+        } finally { Close-CwlSession $s }
+    }
+    It '途絶候補の総数を保ち、長さが同じときは先に発生した区間を優先して時刻順に掲載する' {
+        $p = New-LogCsv @(0, 1, 6, 8, 13, 22, 24 | ForEach-Object { @{ t = $_; m = 'INFO ok' } })
+        $s = Invoke-TestAnalysis $p @{ anomaly = @{ gapFactor = 0; gapMinSeconds = 1; maxGaps = 2 } }
+        try {
+            Assert-Equal 6 $s.Analysis.GapCount
+            Assert-Equal 2 $s.Analysis.Gaps.Count
+            Assert-Equal (Get-Ticks '2026-12-26T01:00:01Z') $s.Analysis.Gaps[0].From
+            Assert-Close 5 $s.Analysis.Gaps[0].Seconds
+            Assert-Close 9 $s.Analysis.Gaps[1].Seconds
+        } finally { Close-CwlSession $s }
+    }
     It 'Trace ID で複数ファイルのログを関連付ける' {
         $t = '1-5759e988-bd862e3fe1be46a994272793'; $a = New-LogCsv @(@{ t = 0; m = "INFO start traceId=$t" }, @{ t = 1; m = 'INFO other traceId=1-5759e988-000000000000000000000000' }); $b = New-LogCsv @(@{ t = 2; m = "ERROR end traceId=$t"; s = 'ecs/back/ffffffffffffffffffffffffffffffff' })
         $s = Invoke-TestAnalysis @($a, $b); try { $i = 0; while ($s.Rules.IdRules[$i].Id -ne 'traceId') { $i++ }; Assert-Equal 2 @([Cwl.CorrelationAnalyzer]::Related($s.Load, $i, $t, $null)).Count } finally { Close-CwlSession $s }
@@ -212,6 +269,7 @@ Describe '分析結果の説明と時間帯別の集計' {
             Assert-Equal 3 $s.Analysis.Error
             Assert-Match '日時不明.*1 件' ($f.Overview -join ' ')
             Assert-Match '平均.*1\.0 件' ($f.Observations -join ' ')
+            Assert-Match '終了時刻を含まない' ($f.Observations -join ' ')
         } finally { Close-CwlSession $s }
     }
     It '指定期間が日をまたぐ場合は、ログが 1 日に集中していても日付を表示する' {
@@ -251,6 +309,24 @@ Describe '分析結果の説明と時間帯別の集計' {
     }
 }
 Describe '検索範囲とレポートの整合性' {
+    It '検索一致後の除外と全体の除外を分けて示し、実際の集計対象をエラー率の分母とする' {
+        $p = New-LogCsv @(@{ t = 0; m = 'ERROR hit' }, @{ t = 1; m = 'INFO other' }, @{ t = 2; m = 'WARN hit' }, @{ t = 3; m = 'WARN other' })
+        foreach ($target in 'population', 'displayed') {
+            $s = Invoke-TestAnalysis $p @{ search = @{ pattern = 'hit' }; exclude = @{ levels = @('WARN') }; analysis = @{ target = $target } }
+            try {
+                $summary = (Get-CwlFindings $s).Overview -join ' '
+                Assert-Match '一致した 2 件のうち、1 件を除外' $summary
+                Assert-Match '合計 2 件.*一致しなかった 1 件.*検索不一致' $summary
+                if ($target -eq 'population') { Assert-Match '集計対象 2 件のうち.*エラー率 50' $summary }
+                else { Assert-Match '集計対象 1 件のうち.*エラー率 100' $summary }
+            } finally { Close-CwlSession $s }
+        }
+    }
+    It '検索一致がなく全件が除外条件にも該当した場合は両方の理由を示す' {
+        $s = Invoke-TestAnalysis (New-LogCsv @(@{ t = 0; m = 'INFO other' })) @{ search = @{ pattern = 'hit' }; exclude = @{ levels = @('INFO') } }
+        try { Assert-Match '一致するログはありません.*すべて除外条件' ((Get-CwlFindings $s).Overview -join ' ') }
+        finally { Close-CwlSession $s }
+    }
     It '集計対象から外れたレコードにだけある識別子と HTTP ステータスも一覧に残す' {
         $p = Write-TestFile (Join-Path $dir 'fields.csv') "@timestamp,@message,requestId,httpStatus${n}2026-12-26T01:00:00Z,INFO ok,,${n}2026-12-26T01:00:01Z,ERROR failed,req-1234,503"
         $s = Invoke-TestAnalysis $p @{ exclude = @{ levels = @('ERROR') } }
@@ -303,6 +379,15 @@ Describe '降順のファイルと同時刻のイベント' {
     }
 }
 Describe '異常候補がない場合のレポート' {
+    It 'エラー率の閾値を指定しても必要件数を満たす区間がなければ判定済みにしない' {
+        $s = Invoke-TestAnalysis (New-LogCsv @(@{ t = 0; m = 'ERROR single' })) @{ anomaly = @{ errorRateThreshold = 20 } }
+        try {
+            $method = @($s.Analysis.AnomalyMethods | Where-Object { $_.Method -eq '閾値' -and $_.Metric -eq 'エラー率' })[0]
+            Assert-Equal '標本不足' $method.Status
+            Assert-Equal 0 $method.Samples
+            Assert-Match '不足.*判定できません' (Get-CwlFindings $s).AnomalyNote
+        } finally { Close-CwlSession $s }
+    }
     It '日時のないログを異常なしと扱わない' {
         $s = Invoke-TestAnalysis (Write-TestFile (Join-Path $dir 'no-dates.csv') "@message${n}INFO ok${n}WARN retry")
         try { Assert-Match '日時.*判定できません' (Get-CwlFindings $s).AnomalyNote } finally { Close-CwlSession $s }

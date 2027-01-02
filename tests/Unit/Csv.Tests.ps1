@@ -49,6 +49,35 @@ Describe 'CSV パーサー' {
         Assert-Equal 2 $r[1].Line
         Assert-Equal 3 $r[2].Line
     }
+    It 'レコード長の上限ちょうどなら、改行の種類や末尾の改行の有無によらず読み取れる' {
+        foreach ($row in ('a,' + ('x' * 1022)), ('a,"' + ('あ' * 1020) + '"'), (('x' * 1023) + ',')) {
+            foreach ($eol in '', "`n", "`r", "`r`n") {
+                $text = if ($eol) { $row + $eol + 'next,ok' } else { $row }
+                $r = Read-Csv2 $text -Max 1024
+                Assert-Equal 'Ok' $r[0].Status
+                Assert-Equal $row $r[0].Raw
+                if ($eol) { Assert-Equal 2 $r.Count; Assert-Equal 2 $r[1].Line; Assert-Equal 'next,ok' $r[1].Raw }
+            }
+        }
+    }
+    It '引用符の直後に不正な文字があり上限の位置で CRLF が分かれても、空行を作らない' {
+        $bad = '"a"' + ('x' * 1021)
+        $r = Read-Csv2 ($bad + "`r`nnext,ok") -Max 1024
+        Assert-Equal 'StrayAfterQuote' $r[0].Status
+        Assert-Equal $bad $r[0].Raw
+        Assert-Equal 2 $r.Count
+        Assert-Equal 2 $r[1].Line
+        Assert-Equal 'next,ok' $r[1].Raw
+    }
+    It '小さな上限を超えた直後に大量の行が続いても、後続行を失わない' {
+        foreach ($size in 1025, 1026, 1040) {
+            $r = Read-Csv2 (('x' * $size) + "`r`n" + ("b,ok`r`n" * 800)) -Max 1024
+            Assert-Equal 'TooLong' $r[0].Status
+            Assert-Equal 801 $r.Count
+            Assert-Equal 801 $r[-1].Line
+            Assert-Equal @('b', 'ok') $r[1].Fields
+        }
+    }
     It 'バッファーの境目にある不正なレコードも、原文と行番号を正しく取り出す' {
         # 読み取りのバッファー (65,536 文字) をまたぐように、長さの異なる行の間へ不正なレコードを散らす。
         $sb = New-Object Text.StringBuilder; $want = New-Object 'System.Collections.Generic.List[string]'

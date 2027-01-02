@@ -85,6 +85,38 @@ namespace Cwl
             return order.ToArray();
         }
 
+        // 数値に変換する前に機密列を伏せ、明細・再集計・グラフに同じ値を使う。
+        public AggregateTable ForOutput(Masker masker, ProgressState progress)
+        {
+            if (masker == null) return this;
+            AggregateTable output = null;
+            for (int i = 0; i < Rows.Count; i++)
+            {
+                if ((i & 1023) == 0 && progress != null) progress.ThrowIfCancelled();
+                string[] row = Rows[i];
+                for (int c = 0; c < Columns.Length; c++)
+                {
+                    string value = masker.MaskField(Columns[c].Name, row[c]);
+                    if (value == row[c]) continue;
+
+                    // 再出力のために元の表を保ち、変更が必要な行だけを複製する。
+                    if (output == null)
+                    {
+                        output = new AggregateTable();
+                        output.Columns = Columns;
+                        output.Rows.AddRange(Rows);
+                        output.Ticks.AddRange(Ticks);
+                    }
+                    if (output.Rows[i] == row) output.Rows[i] = (string[])row.Clone();
+                    output.Rows[i][c] = value;
+                    if (c == TimeColumn) output.Ticks[i] = TimestampParser.Unknown;
+                }
+            }
+            if (output == null) return this;
+            output.Finish();
+            return output;
+        }
+
         public void Finish()
         {
             for (int c = 0; c < Columns.Length; c++)
@@ -162,7 +194,7 @@ namespace Cwl
                         break;
                     case "avg":
                         a.TotalLabel = "算出不可";
-                        a.Note = "区間ごとの件数が異なるため、平均値の単純平均は全体の平均にならない。元のログから計算する必要がある";
+                        a.Note = "全体の平均を求めるには、各区間の平均値に加えて測定件数が必要です。";
                         break;
                     case "pct":
                         a.TotalLabel = "算出不可";
@@ -178,12 +210,18 @@ namespace Cwl
                         break;
                     case "ratio":
                         a.TotalLabel = "算出不可";
-                        a.Note = "分母が区間ごとに異なるため、比率の平均は全体の比率にならない";
+                        a.Note = "全体の比率を求めるには、各区間の分子と分母が必要です。";
                         break;
                     default:
                         a.TotalLabel = "算出不可";
                         a.Note = "列の意味を特定できないため、合計・平均は算出しない";
                         break;
+                }
+                if (a.Missing > 0 && (kind == "count" || kind == "sum" || kind == "max" || kind == "min"))
+                {
+                    a.Total = null;
+                    a.TotalLabel = "算出不可";
+                    a.Note = "数値を確認できない行が " + Text.N0(a.Missing) + " 行あります。区間の最小・最大には、数値を確認できた行だけを使いました。";
                 }
                 Summary.Add(a);
             }
@@ -226,7 +264,7 @@ namespace Cwl
             Errors(r, store, progress);
             PerformanceAnalyzer.Run(r, store, progress);
             CorrelationAnalyzer.Run(r, store, progress);
-            Gaps(r, store);
+            Gaps(r, store, progress);
             AnomalyDetector.Run(r);
             r.Seconds = sw.Elapsed.TotalSeconds;
             progress.SampleMemory();
@@ -543,11 +581,6 @@ namespace Cwl
             return (ix.Flags & RecFlags.HasException) != 0 && (lv == LogLevel.UNKNOWN || Levels.IsWarn(lv));
         }
 
-        private static IEnumerable<int[]> Chunks(List<int> list, ProgressState progress)
-        {
-            for (int i = 0; i < list.Count; i += Batch) { progress.ThrowIfCancelled(); yield return list.GetRange(i, Math.Min(Batch, list.Count - i)).ToArray(); }
-        }
-
         private static void Errors(AnalysisResult r, LogStore store, ProgressState progress)
         {
             AnalysisOptions o = r.Options;
@@ -569,7 +602,7 @@ namespace Cwl
             List<ErrorLocal> locals = new List<ErrorLocal>();
             try
             {
-                OrderedParallel.Run<int[], ErrorLocal, ErrorItem[]>(Chunks(targets, progress), o.Degree,
+                OrderedParallel.Run<int[], ErrorLocal, ErrorItem[]>(OrderedParallel.Chunks(targets, Batch, progress), o.Degree,
                     delegate
                     {
                         ErrorLocal l = new ErrorLocal();
@@ -752,17 +785,22 @@ namespace Cwl
 
         // ------------------------------------------------------------------ ログの間隔
 
-        private static void AddGapIfLong(List<Gap> all, double limit, long from, long to, string edge)
+        private static void AddGapIfLong(AnalysisResult r, SortedSet<Gap> top, long from, long to, string edge)
         {
-            if (to <= from || (to - from) / (double)TimeSpan.TicksPerSecond < limit) return;
-            Gap g = new Gap();
-            g.From = from;
-            g.To = to;
-            g.Edge = edge;
-            all.Add(g);
+            if (to <= from || (to - from) / (double)TimeSpan.TicksPerSecond < r.GapThresholdSeconds) return;
+            r.GapCount++;
+            if (top.Count == r.Options.MaxGaps)
+            {
+                // 長さが同じなら先に発生した区間を残す。掲載しない候補は保持しない。
+                Gap last = top.Max;
+                long difference = (to - from) - (last.To - last.From);
+                if (difference < 0 || (difference == 0 && from >= last.From)) return;
+                top.Remove(last);
+            }
+            top.Add(new Gap { From = from, To = to, Edge = edge });
         }
 
-        private static void Gaps(AnalysisResult r, LogStore store)
+        private static void Gaps(AnalysisResult r, LogStore store, ProgressState progress)
         {
             int n = (int)(r.Total - r.NoTime);
             r.GapThresholdSeconds = r.Options.GapMinSeconds;
@@ -774,6 +812,7 @@ namespace Cwl
                 long prev = r.MinTicks;
                 for (int k = 1; k < n; k++)
                 {
+                    if ((k & 8191) == 0) progress.ThrowIfCancelled();
                     long next = store.Index[r.Target[k]].UtcTicks;
                     sorted[k - 1] = (next - prev) / (double)TimeSpan.TicksPerSecond;
                     prev = next;
@@ -786,26 +825,28 @@ namespace Cwl
                 limit = Math.Max(limit, r.IntervalP95Seconds.Value * r.Options.GapFactor);
             }
             r.GapThresholdSeconds = limit;
-            List<Gap> all = new List<Gap>();
+            SortedSet<Gap> top = new SortedSet<Gap>(Comparer<Gap>.Create(delegate(Gap a, Gap b)
+            {
+                int c = (b.To - b.From).CompareTo(a.To - a.From);
+                return c != 0 ? c : a.From.CompareTo(b.From);
+            }));
             // 最長の間隔も閾値に達しない場合は、元の並びを再走査する必要がない。
             if (r.IntervalMaxSeconds >= limit)
             {
                 long from = r.MinTicks;
                 for (int k = 1; k < n; k++)
                 {
+                    if ((k & 8191) == 0) progress.ThrowIfCancelled();
                     long to = store.Index[r.Target[k]].UtcTicks;
-                    AddGapIfLong(all, limit, from, to, "");
+                    AddGapIfLong(r, top, from, to, "");
                     from = to;
                 }
             }
             // 利用者が期間を指定した場合は、期間の開始から最初のログまでと、最後のログから期間の終了までも調べる。
-            AddGapIfLong(all, limit, r.RangeStart, r.MinTicks, "期間の開始から最初のログまで");
-            AddGapIfLong(all, limit, r.MaxTicks, r.RangeEnd, "最後のログから期間の終了まで");
-            r.GapCount = all.Count;
-            all.Sort(delegate(Gap a, Gap b) { int c = b.Seconds.CompareTo(a.Seconds); return c != 0 ? c : a.From.CompareTo(b.From); });
-            if (all.Count > r.Options.MaxGaps) all.RemoveRange(r.Options.MaxGaps, all.Count - r.Options.MaxGaps);
-            all.Sort(delegate(Gap a, Gap b) { return a.From.CompareTo(b.From); });
-            r.Gaps.AddRange(all);
+            AddGapIfLong(r, top, r.RangeStart, r.MinTicks, "期間の開始から最初のログまで");
+            AddGapIfLong(r, top, r.MaxTicks, r.RangeEnd, "最後のログから期間の終了まで");
+            r.Gaps.AddRange(top);
+            r.Gaps.Sort(delegate(Gap a, Gap b) { return a.From.CompareTo(b.From); });
         }
     }
 
@@ -1068,6 +1109,17 @@ namespace Cwl
         public LoadResult Load;
         public FilterResult Filter;
         public int[] Target = new int[0];
+
+        /// <summary>集計に含めた ERROR 系だけを集計対象と同じ順で返す。</summary>
+        public int[] ErrorRows()
+        {
+            int[] rows = new int[Error];
+            int at = 0;
+            foreach (int seq in Target)
+                if (Levels.IsError((LogLevel)Load.Store.Index[seq].Level)) rows[at++] = seq;
+            return rows;
+        }
+
         public long Total, Matched, NoTime, Error, Warn, Displayed;
         public long[] LevelCounts = new long[Levels.Count];
         public long[] LevelMatched = new long[Levels.Count];
@@ -1464,8 +1516,17 @@ namespace Cwl
             {
                 Runs run = new Runs(r, "閾値", "エラー率", "%");
                 run.Kind = "閾値以上";
-                foreach (Bucket b in r.Series.Buckets) if (b.Total >= o.MinCount && 100.0 * b.Error / b.Total >= o.ErrorRateThreshold) run.Add(b, 100.0 * b.Error / b.Total, null, o.ErrorRateThreshold, "利用者が設定した閾値以上");
-                Status(r, "閾値", "エラー率", "判定済み", o.ErrorRateThreshold.ToString("0.##", CultureInfo.InvariantCulture) + "% 以上 (" + o.MinCount + " 件以上の区間)" + run.Detail, run.Count, r.Series.Buckets.Count, null, o.ErrorRateThreshold, "%");
+                int samples = 0;
+                foreach (Bucket b in r.Series.Buckets)
+                {
+                    if (b.Total < o.MinCount) continue;
+                    samples++;
+                    double rate = 100.0 * b.Error / b.Total;
+                    if (rate >= o.ErrorRateThreshold) run.Add(b, rate, null, o.ErrorRateThreshold, "利用者が設定した閾値以上");
+                }
+                string detail = samples == 0 ? "ログが " + o.MinCount + " 件以上ある区間がないため、判定できません" :
+                    "ログが " + o.MinCount + " 件以上ある区間で、エラー率が " + o.ErrorRateThreshold.ToString("0.##", CultureInfo.InvariantCulture) + "% 以上" + run.Detail;
+                Status(r, "閾値", "エラー率", samples == 0 ? "標本不足" : "判定済み", detail, run.Count, samples, null, o.ErrorRateThreshold, "%");
             }
         }
 
@@ -1695,6 +1756,17 @@ namespace Cwl
     /// </summary>
     public static class OrderedParallel
     {
+        internal static IEnumerable<int[]> Chunks(List<int> list, int size, ProgressState progress)
+        {
+            for (int i = 0; i < list.Count; i += size)
+            {
+                progress.ThrowIfCancelled();
+                int[] batch = new int[Math.Min(size, list.Count - i)];
+                list.CopyTo(i, batch, 0, batch.Length);
+                yield return batch;
+            }
+        }
+
         public static void Run<TIn, TLocal, TOut>(IEnumerable<TIn> source, int degree, Func<TLocal> createLocal,
             Func<TLocal, TIn, TOut> work, Action<TOut> sink)
         {
@@ -1901,7 +1973,7 @@ namespace Cwl
             Focus(r, store, scope);
 
             // --- 起点の選定
-            List<Seeds.Seed> seeds = new List<Seeds.Seed>(r.CorrelationSeeds == null ? new List<Seeds.Seed>() : new List<Seeds.Seed>(r.CorrelationSeeds.Map.Values));
+            List<Seeds.Seed> seeds = r.CorrelationSeeds == null ? new List<Seeds.Seed>() : new List<Seeds.Seed>(r.CorrelationSeeds.Map.Values);
             r.CorrelationSeeds = null;
             seeds.RemoveAll(delegate(Seeds.Seed s) { return Priority(rules[s.Type].Id) >= 9; });
             seeds.Sort(delegate(Seeds.Seed a, Seeds.Seed b)
@@ -1915,22 +1987,26 @@ namespace Cwl
             });
             // グループ番号と識別子の番号を 1 つの int に詰める。識別子が 64 件を超えると、固定の 64 では隣のグループへ溢れる。
             int stride = Math.Max(1, rules.Count);
-            Dictionary<string, List<int>> wanted = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+            // 全件走査で「種別 + 値」の文字列を毎回作らず、識別子の種類別に検索する。
+            Dictionary<string, int>[] wanted = new Dictionary<string, int>[rules.Count];
+            Dictionary<string, int> requested = new Dictionary<string, int>(StringComparer.Ordinal);
             HashSet<int> covered = new HashSet<int>();
             foreach (string v in o.FocusIds)
             {
                 if (string.IsNullOrWhiteSpace(v)) continue;
+                string value = v.Trim();
+                if (requested.ContainsKey(value)) continue;
                 CorrelationGroup g = new CorrelationGroup();
-                g.Value = v.Trim();
+                g.Value = value;
                 g.Origin = "利用者指定";
-                Want(wanted, "*\u0001" + g.Value, r.Correlations.Count);
+                requested.Add(value, r.Correlations.Count);
                 r.Correlations.Add(g);
             }
             int picked = 0;
             foreach (Seeds.Seed s in seeds)
             {
                 if (picked >= o.CorrelationGroups) break;
-                if (o.FocusIds.Contains(s.Value)) { foreach (int q in s.Seqs) covered.Add(q); continue; } // 利用者指定の組として出力済み
+                if (requested.ContainsKey(s.Value)) { foreach (int q in s.Seqs) covered.Add(q); continue; } // 利用者指定の組として出力済み
                 // 同じエラーが Trace ID と Request ID の両方で選ばれることを避ける。
                 bool isNew = false;
                 foreach (int q in s.Seqs) if (!covered.Contains(q)) { isNew = true; break; }
@@ -1941,7 +2017,8 @@ namespace Cwl
                 g.IdName = rules[s.Type].Name;
                 g.Value = s.Value;
                 g.Origin = "エラー起点";
-                Want(wanted, s.Type + "\u0001" + s.Value, r.Correlations.Count);
+                if (wanted[s.Type] == null) wanted[s.Type] = new Dictionary<string, int>(StringComparer.Ordinal);
+                wanted[s.Type].Add(s.Value, r.Correlations.Count);
                 r.Correlations.Add(g);
                 picked++;
             }
@@ -1956,7 +2033,7 @@ namespace Cwl
             List<Local> locals = new List<Local>();
             try
             {
-                OrderedParallel.Run<int[], Local, Part>(Chunks(withIds, progress), o.Degree,
+                OrderedParallel.Run<int[], Local, Part>(OrderedParallel.Chunks(withIds, Batch, progress), o.Degree,
                     delegate { Local l = new Local(); l.Reader = store.OpenReader(); lock (locals) locals.Add(l); return l; },
                     delegate(Local l, int[] seqs)
                     {
@@ -1973,13 +2050,13 @@ namespace Cwl
                                 Hash128 x = Hash128.Start();
                                 x.Add(ids[i]);
                                 h[i].Add(x.A ^ x.B);
-                                List<int> gs;
-                                for (int pass = 0; pass < 2 && wanted.Count > 0; pass++)
-                                {
-                                    if (!wanted.TryGetValue((pass == 0 ? i.ToString() : "*") + "\u0001" + ids[i], out gs)) continue;
-                                    if (done == null) done = new HashSet<int>();
-                                    foreach (int g in gs) if (done.Add(g)) p.Hits.Add(new KeyValuePair<int, int>(checked(g * stride + i), seq));
-                                }
+                            int group;
+                            if (wanted[i] != null && wanted[i].TryGetValue(ids[i], out group))
+                                p.Hits.Add(new KeyValuePair<int, int>(checked(group * stride + i), seq));
+                            // 利用者指定の値は複数の種類の ID に一致し得る。1 レコードにつき 1 回だけ数える。
+                            if (requested.Count == 0 || !requested.TryGetValue(ids[i], out group)) continue;
+                            if (done == null) done = new HashSet<int>();
+                            if (done.Add(group)) p.Hits.Add(new KeyValuePair<int, int>(checked(group * stride + i), seq));
                             }
                         }
                         p.Hashes = new ulong[rules.Count][];
@@ -2019,18 +2096,6 @@ namespace Cwl
                 s.Distinct = distinct[i].Count;
                 r.Ids.Add(s);
             }
-        }
-
-        private static void Want(Dictionary<string, List<int>> map, string key, int group)
-        {
-            List<int> l;
-            if (!map.TryGetValue(key, out l)) { l = new List<int>(); map[key] = l; }
-            l.Add(group);
-        }
-
-        private static IEnumerable<int[]> Chunks(List<int> list, ProgressState progress)
-        {
-            for (int i = 0; i < list.Count; i += Batch) { progress.ThrowIfCancelled(); yield return list.GetRange(i, Math.Min(Batch, list.Count - i)).ToArray(); }
         }
 
         /// <summary>指定時刻の前後のログ。両端の時刻を含む。</summary>
@@ -2378,10 +2443,14 @@ namespace Cwl
                     if (header && warnings != null) warnings.Add("列名が空のため「" + name + "」として扱います。");
                 }
                 string unique = name;
-                int n = 2;
-                while (seen.ContainsKey(unique)) unique = name + " (" + (n++).ToString(CultureInfo.InvariantCulture) + ")";
-                if (unique != name && warnings != null) warnings.Add("列名「" + name + "」が重複しているため、" + (i + 1).ToString(CultureInfo.InvariantCulture) + " 列目を「" + unique + "」として扱います。");
-                seen[unique] = i;
+                int n;
+                if (seen.TryGetValue(name, out n))
+                {
+                    do { unique = name + " (" + (++n).ToString(CultureInfo.InvariantCulture) + ")"; } while (seen.ContainsKey(unique));
+                    if (warnings != null) warnings.Add("列名「" + name + "」が重複しているため、" + (i + 1).ToString(CultureInfo.InvariantCulture) + " 列目を「" + unique + "」として扱います。");
+                    seen[name] = n;
+                }
+                seen[unique] = 1;
                 ColumnInfo c = new ColumnInfo();
                 c.Index = i;
                 c.Name = unique;
@@ -2479,9 +2548,22 @@ namespace Cwl
             if (Regex.IsMatch(k, @"^max|max$|maximum|最大")) return "max";
             if (Regex.IsMatch(k, @"^min(?!ute)|min$|minimum|最小")) return "min";
             if (Regex.IsMatch(k, @"distinct|unique|ユニーク")) return "distinct";
-            if (Regex.IsMatch(k, @"count|cnt$|^num|^number|hits$|invocations$|requests$|errors$|件数|回数")) return "count";
+            // accountId や discount は count を含む。件数の別名は語頭・語尾を手掛かりにする。
+            if (Regex.IsMatch(k, @"^count(?!ry|ries|down)|(?<!ac)(?<!dis)count$|cnt$|^num|hits$|invocations$|requests$|errors$|件数|回数")) return "count";
             if (Regex.IsMatch(k, @"^sum|sum$|^total|total$|合計")) return "sum";
             return "";
+        }
+
+        // 数字だけの識別子でも桁や先頭のゼロを保持し、Epoch や測定値には変換しない。
+        internal static bool IsIdentifier(ColumnInfo column)
+        {
+            switch (column.Role)
+            {
+                case Roles.EventId: case Roles.Ptr: case Roles.RequestId: case Roles.TraceId:
+                case Roles.SpanId: case Roles.CorrelationId: case Roles.SessionId: case Roles.Task: return true;
+            }
+            string key = JsonDocument.NormalizeName(column.Name);
+            return key == "id" || key == "account" || key.EndsWith("accountid", StringComparison.Ordinal);
         }
 
         private static void Classify(FormatInfo r)
@@ -2522,7 +2604,8 @@ namespace Cwl
                     string kind = ClassifyAggregate(cols[i].Name);
                     if (kind.Length == 0)
                     {
-                        if (cols[i].NonEmpty > 0 && cols[i].TimeLike == cols[i].NonEmpty) kind = "timebin";
+                        if (IsIdentifier(cols[i])) kind = "key";
+                        else if (cols[i].NonEmpty > 0 && cols[i].TimeLike == cols[i].NonEmpty) kind = "timebin";
                         else kind = cols[i].NonEmpty > 0 && cols[i].Numeric == cols[i].NonEmpty && cols[i].Role.Length == 0 ? "unknown" : "key";
                     }
                     cols[i].AggKind = kind;
@@ -2540,7 +2623,7 @@ namespace Cwl
                 // 日時列は指定された書式で読み込むため、その書式に合う列を優先する。
                 int best = -1;
                 for (int i = 0; i < cols.Length; i++)
-                    if (cols[i].Role.Length == 0 && cols[i].NonEmpty > 0 && cols[i].TimeLike * 10 >= cols[i].NonEmpty * 8
+                    if (cols[i].Role.Length == 0 && cols[i].NonEmpty > 0 && cols[i].TimeLike * 10 >= cols[i].NonEmpty * 8 && !IsIdentifier(cols[i])
                         && (best < 0 || cols[i].TimeInFormat > cols[best].TimeInFormat || (cols[i].TimeInFormat == cols[best].TimeInFormat && cols[i].TimeLike > cols[best].TimeLike))) best = i;
                 if (best >= 0)
                 {
@@ -2666,7 +2749,7 @@ namespace Cwl
         private readonly TextReader _reader;
         private readonly char _delim;
         private readonly char _quote;
-        private readonly int _maxRecord;
+        private readonly int _capacity;
         private char[] _buf;
         private int _pos;
         private int _end;
@@ -2674,6 +2757,7 @@ namespace Cwl
         private int _recEnd;
         private int _segStart;
         private bool _eof;
+        private bool _skipLf;
         private bool _overflow;
         private string _pendingRaw;
         private long _line = 1;
@@ -2684,8 +2768,9 @@ namespace Cwl
             _reader = reader;
             _delim = delimiter;
             _quote = quote;
-            _maxRecord = Math.Max(1024, maxRecordChars);
-            _buf = new char[Math.Min(65536, _maxRecord)];
+            // レコード末尾の区切り改行と EOF を見分けるため、上限の外に 1 文字だけ先読みできるようにする。
+            _capacity = (int)Math.Min(int.MaxValue, (long)Math.Max(1024, maxRecordChars) + 1);
+            _buf = new char[Math.Min(65537, _capacity)];
         }
 
         public CsvStatus Status { get; private set; }
@@ -2727,6 +2812,12 @@ namespace Cwl
             _recStart = _pos;
             RecordLine = _line;
             RecordEndLine = _line;
+            if (_skipLf)
+            {
+                _skipLf = false;
+                if (Fill() && _buf[_pos] == '\n') _pos++;
+                _recStart = _pos;
+            }
             if (_pos >= _end && !Fill()) { _recEnd = _recStart; return false; }
 
             bool firstUnquoted = _buf[_pos] != _quote;
@@ -2833,7 +2924,12 @@ namespace Cwl
         private void ConsumeNewline()
         {
             char c = _buf[_pos++];
-            if (c == '\r' && (_pos < _end || Fill()) && _buf[_pos] == '\n') _pos++;
+            // CR がバッファーの末尾なら、原文を返し終えてから次の Read で LF を消費する。
+            if (c == '\r')
+            {
+                if (_pos == _end) _skipLf = true;
+                else if (_buf[_pos] == '\n') _pos++;
+            }
             _line++;
         }
 
@@ -2873,6 +2969,7 @@ namespace Cwl
                 if (_buf[p] == '\r')
                 {
                     if (p + 1 >= _end) { _pos = _end; Fill(); p = _recStart + offset; }
+                    if (p + 1 >= _end) _skipLf = true;
                     offset += (p + 1 < _end && _buf[p + 1] == '\n') ? 2 : 1;
                 }
                 else offset += 1;
@@ -2894,8 +2991,8 @@ namespace Cwl
         /// <summary>上限を超えた不正レコードの残骸を次の改行まで読み飛ばし、後続レコードに混入しないようにする。</summary>
         private long SkipOverflowRest(long line)
         {
-            // GetRawText() が呼ばれる前にバッファを上書きしないよう、原文を保持する退避は行わず末尾の改行まで _reader から直接読み飛ばす。
-            char[] skip = new char[4096];
+            // 読み越した次の行を PutBackSkipped で元のバッファーに戻せる長さに限る。
+            char[] skip = new char[Math.Min(4096, _buf.Length)];
             bool prevCr = false;
             while (true)
             {
@@ -2930,8 +3027,7 @@ namespace Cwl
 
         private void PutBackSkipped(char[] skip, int offset, int count)
         {
-            // 直前に確定した原文 (_recStart.._recEnd) は保持しつつ、次の Read で残りを読めるよう末尾に余白があれば追記する。
-            // _buf が満杯のときは _recRaw に退避してバッファ先頭へ戻す。
+            // GetRawText が返す原文を退避してから、次のレコードをバッファーの先頭に戻す。
             if (count == 0) { _pos = _end; return; }
             _pendingRaw = new string(_buf, _recStart, _recEnd - _recStart);
             Array.Copy(skip, offset, _buf, 0, count);
@@ -2987,8 +3083,8 @@ namespace Cwl
             }
             if (_end >= _buf.Length)
             {
-                if (_buf.Length >= _maxRecord) { _overflow = true; return false; }
-                Array.Resize(ref _buf, (int)Math.Min((long)_buf.Length * 2, _maxRecord));
+                if (_buf.Length == _capacity) { _overflow = true; return false; }
+                Array.Resize(ref _buf, (int)Math.Min((long)_buf.Length * 2, _capacity));
             }
             int n = _reader.Read(_buf, _end, _buf.Length - _end);
             if (n <= 0) { _eof = true; return false; }
@@ -4615,7 +4711,7 @@ namespace Cwl
                 for (int i = 0; i < cols.Length; i++)
                 {
                     string k = CsvFormatDetector.ClassifyAggregate(cols[i].Name);
-                    if (k.Length == 0) k = cols[i].Role == Roles.Timestamp ? "timebin" : (cols[i].NonEmpty > 0 && cols[i].Numeric == cols[i].NonEmpty ? "unknown" : "key");
+                    if (k.Length == 0) k = cols[i].Role == Roles.Timestamp ? "timebin" : (!CsvFormatDetector.IsIdentifier(cols[i]) && cols[i].NonEmpty > 0 && cols[i].Numeric == cols[i].NonEmpty ? "unknown" : "key");
                     cols[i].AggKind = k;
                 }
                 f.Format.IsAggregated = true;
@@ -5148,36 +5244,40 @@ namespace Cwl
 
             private void MarkContentGroup(LogStore store, List<int> group, LoadResult result)
             {
-                // イベント ID または @ptr が異なるレコードは別のイベントと確定できるため、ひとまとまりの「正当な繰り返し」とみなす。
-                Dictionary<int, List<int>> bySource = new Dictionary<int, List<int>>();
-                List<int> keysInOrder = new List<int>();
-                for (int i = 0; i < group.Count; i++)
+                // 同一内容の組は読み込み順なので、同じファイルのレコードは連続する。
+                // ID の有無にかかわらずファイルごとに数え、異なる ID のイベントは必ず残す。
+                int keep = -1, largest = 0, identified = 0;
+                for (int i = 0; i < group.Count; )
                 {
-                    int key = _hasIdColumns && _kind[group[i]] != 0 ? -1 : store.Index[group[i]].FileId;
-                    List<int> l;
-                    if (!bySource.TryGetValue(key, out l)) { l = new List<int>(); bySource[key] = l; keysInOrder.Add(key); }
-                    l.Add(group[i]);
-                }
-                // 同じ内容が最も多く含まれるファイルの件数を「実際に出力された件数」とみなし、残りを重複候補とする。
-                int keep = keysInOrder[0];
-                foreach (int k in keysInOrder) if (bySource[k].Count > bySource[keep].Count) keep = k;
-                foreach (int k in keysInOrder)
-                {
-                    List<int> l = bySource[k];
-                    if (k == keep)
+                    int file = store.Index[group[i]].FileId;
+                    int start = i;
+                    do
                     {
-                        if (k == -1) continue;
-                        for (int i = 1; i < l.Count; i++)
-                        {
-                            RecIndex[] c = store.Index.Chunk(l[i]);
-                            int o = ChunkedArray<RecIndex>.Offset(l[i]);
-                            c[o].DupKind = 3;
-                            c[o].Flags |= RecFlags.SameFileRepeat;
-                            result.RepeatInFile++;
-                        }
+                        if (_hasIdColumns && _kind[group[i]] != 0) identified++;
+                        i++;
+                    } while (i < group.Count && store.Index[group[i]].FileId == file);
+                    if (i - start > largest) { keep = file; largest = i - start; }
+                }
+
+                // 最大件数に足りない分だけ、最も多いファイルの ID なしの行で補う。
+                int remaining = largest - identified;
+                foreach (int seq in group)
+                {
+                    if (_hasIdColumns && _kind[seq] != 0) continue;
+                    if (store.Index[seq].FileId != keep || remaining <= 0)
+                    {
+                        SetDup(store, seq, 2);
+                        result.DuplicateAcrossFiles++;
                         continue;
                     }
-                    foreach (int seq in l) { SetDup(store, seq, 2); result.DuplicateAcrossFiles++; }
+                    bool first = remaining == largest;
+                    remaining--;
+                    if (first) continue; // ID がない組では先頭の 1 件を残す
+                    RecIndex[] c = store.Index.Chunk(seq);
+                    int o = ChunkedArray<RecIndex>.Offset(seq);
+                    c[o].DupKind = 3;
+                    c[o].Flags |= RecFlags.SameFileRepeat;
+                    result.RepeatInFile++;
                 }
             }
 
@@ -7038,7 +7138,7 @@ namespace Cwl
             {
                 // イベント ID はロググループ・ストリームの範囲内での一意性として扱う。
                 Hash128 a = Hash128.Start();
-                a.Add(eid); a.Add(p.Group); a.Add(p.Stream);
+                a.Add(idKind); a.Add(eid); a.Add(p.Group); a.Add(p.Stream);
                 p.IdHash = a;
                 p.IdHashKind = idKind;
             }
@@ -8116,9 +8216,9 @@ namespace Cwl
                         e++;
                     }
                     if (e > _i && e < _s.Length && par == 0 && OperatorAt(e) != null) { field = _s.Substring(_i, e - _i); opAt = e; }
-                    else if (e > _i && par == 0 && IsKnown(_s.Substring(_i, e - _i)))
+                    else if (e > _i && par == 0 && (!_checkFields || IsKnown(_s.Substring(_i, e - _i))))
                     {
-                        // 「level >= ERROR」のように、演算子の前に空白を入れた書き方。既知の項目名の場合だけ受け付ける。
+                        // 「level >= ERROR」のように、演算子の前に空白を入れた書き方。列名は読み込み後に検証する。
                         int q = e;
                         while (q < _s.Length && char.IsWhiteSpace(_s[q])) q++;
                         if (q > e && OperatorAt(q) != null) { field = _s.Substring(_i, e - _i); opAt = q; }
@@ -8129,7 +8229,9 @@ namespace Cwl
                     string actual = null;
                     bool known = field == "*" || _fields.TryGetValue(field, out actual) || SearchExpression.IsVirtual(field, _rules);
                     if (actual == null) actual = field;
-                    if (known || _s[start] == '[')
+                    // 読み込み前は、演算子の前に空白を置いた CSV 列も仮に受け付ける。
+                    // 空白のない path=/var/log などは従来どおり文字列にもなり得る。
+                    if (known || _s[start] == '[' || (!_checkFields && char.IsWhiteSpace(_s[opAt - 1])))
                     {
                         if (!known && _checkFields) throw Error("列「" + field + "」が見つかりません", start);
                         return FieldTerm(t, actual, opAt);
@@ -8518,7 +8620,7 @@ namespace Cwl
         private readonly Dictionary<string, string> _tokens = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _counters = new Dictionary<string, int>(StringComparer.Ordinal);
         private readonly HashSet<string> _emitted = new HashSet<string>(StringComparer.Ordinal);
-        private readonly Dictionary<string, MaskRule> _byName = new Dictionary<string, MaskRule>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, MaskRule> _byName = new Dictionary<string, MaskRule>(StringComparer.Ordinal);
         private readonly List<KeyValuePair<string, string>> _literals = new List<KeyValuePair<string, string>>();
         private bool _probing;
         private const string Probe = "Abcd1234Efgh5678Ijkl";
@@ -8607,6 +8709,12 @@ namespace Cwl
                     if (m.Success && g.Success && g.Index == head.Length && g.Length == Probe.Length && !_regex[i].IsMatch(Probe)) rule = _rules[i];
                 }
                 catch (RegexMatchTimeoutException) { rule = _rules[i]; }
+            }
+            // CSV の同名列を区別するために付けた「 (2)」などの連番は、機密列の判定から外す。
+            if (rule == null && name.EndsWith(")", StringComparison.Ordinal))
+            {
+                string original = Regex.Replace(name, @"(?: \([0-9]+\))+\z", "", RegexOptions.RightToLeft);
+                if (original.Length < name.Length) rule = RuleForName(original);
             }
             _byName[name] = rule;
             return rule;
@@ -8865,6 +8973,7 @@ namespace Cwl
         private readonly Masker _masker;
         private readonly int _limit;
         private readonly string _longSheet;
+        private readonly Dictionary<InputFile, Dictionary<string, int>> _extraColumns = new Dictionary<InputFile, Dictionary<string, int>>();
         private readonly Dictionary<string, LongText> _longMap = new Dictionary<string, LongText>(StringComparer.Ordinal);
         public readonly List<LongText> LongTexts = new List<LongText>();
         /// <summary>数式として解釈される文字で始まり、保護したセルの数。</summary>
@@ -9016,6 +9125,43 @@ namespace Cwl
             switch (k) { case 1: return "ID 一致"; case 2: return "別ファイルと内容一致"; case 3: return "同一ファイル内で内容一致"; default: return ""; }
         }
 
+        // ForOutput で準備した表を Excel へまとめて渡す。識別子の先頭の 0 は保持する。
+        public object[,] AggregateRows(AggregateTable table, int from, int count, int shown)
+        {
+            object[,] cells = new object[count, shown];
+            for (int i = 0; i < count; i++)
+            {
+                string[] row = table.Rows[from + i];
+                long ticks = table.Ticks[from + i];
+                for (int c = 0; c < shown; c++)
+                {
+                    double v;
+                    if (c == table.TimeColumn && ticks != TimestampParser.Unknown)
+                        cells[i, c] = _clock.ToLocal(ticks).ToOADate();
+                    else if (c != table.TimeColumn && table.Columns[c].AggKind != "key" && AggregateTable.TryNumber(row[c], out v))
+                        cells[i, c] = v;
+                    else if (!string.IsNullOrEmpty(row[c]))
+                        cells[i, c] = Finish(row[c]);
+                }
+            }
+            return cells;
+        }
+
+        // 列順はファイルごとに異なる。FindColumn と同じく、重複を解消した名前を元の見出しより優先する。
+        private int ExtraColumn(InputFile file, string column)
+        {
+            Dictionary<string, int> map;
+            if (!_extraColumns.TryGetValue(file, out map))
+            {
+                map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = file.Format.Columns.Length - 1; i >= 0; i--) map["col:" + file.Format.Columns[i].Original] = i;
+                for (int i = file.ColumnNames.Length - 1; i >= 0; i--) map["col:" + file.ColumnNames[i]] = i;
+                _extraColumns.Add(file, map);
+            }
+            int index;
+            return map.TryGetValue(column, out index) ? index : -1;
+        }
+
         /// <summary>
         /// 指定した列の値を持つ 2 次元配列を作る。
         /// columns: seq / no / time / timeText / level / basis / message / group / stream / container / task / thread / id:N / status / file / label / record / line / state / reason / dup / event / ingestion / col:列名
@@ -9023,9 +9169,10 @@ namespace Cwl
         public object[,] Rows(IList<int> seqs, int from, int count, string[] columns, int firstNo)
         {
             object[,] a = new object[count, columns.Length];
+            LogRecord r = new LogRecord();
             for (int i = 0; i < count; i++)
             {
-                LogRecord r = _reader.Read(seqs[from + i]);
+                _reader.ReadInto(seqs[from + i], r, true, true);
                 for (int c = 0; c < columns.Length; c++) a[i, c] = Value(r, columns[c], firstNo + i);
             }
             return a;
@@ -9065,8 +9212,8 @@ namespace Cwl
             }
             if (column.StartsWith("col:", StringComparison.Ordinal))
             {
-                int i = r.File.FindColumn(column.Substring(4));
-                return i >= 0 && i < r.Fields.Length ? LongCell(r.Fields[i], "ログ", r, null, column.Substring(4), i) : null;
+                int i = ExtraColumn(r.File, column);
+                return i >= 0 && i < r.Fields.Length ? LongCell(r.Fields[i], "ログ", r, null, r.File.ColumnNames[i], i) : null;
             }
             throw new ArgumentException("column: " + column);
         }
@@ -9166,17 +9313,22 @@ namespace Cwl
             w.NewLine = "\r\n";
             for (int c = 0; c < headers.Length; c++) { if (c > 0) w.Write(','); w.Write(Quote(CsvSafe(headers[c]))); }
             w.WriteLine();
+            LogRecord r = new LogRecord();
             for (int i = 0; i < seqs.Count; i++)
             {
                 if ((i & 4095) == 0 && progress != null) { progress.ThrowIfCancelled(); progress.Report(i); }
-                LogRecord r = _reader.Read(seqs[i]);
+                _reader.ReadInto(seqs[i], r, true, true);
                 for (int c = 0; c < columns.Length; c++)
                 {
                     if (c > 0) w.Write(',');
                     string v;
                     if (columns[c] == "time") v = r.HasTime ? _clock.ToLocal(r.Index.UtcTicks).ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture) : "";
                     else if (columns[c] == "message") v = CsvSafe(MessageForOutput(r));
-                    else if (columns[c].StartsWith("col:", StringComparison.Ordinal)) { int k = r.File.FindColumn(columns[c].Substring(4)); v = k >= 0 && k < r.Fields.Length ? CellText.Guard(Hide(r.Fields[k], columns[c].Substring(4), k)) : ""; }
+                    else if (columns[c].StartsWith("col:", StringComparison.Ordinal))
+                    {
+                        int k = ExtraColumn(r.File, columns[c]);
+                        v = k >= 0 && k < r.Fields.Length ? CellText.Guard(Hide(r.Fields[k], r.File.ColumnNames[k], k)) : "";
+                    }
                     else
                     {
                         object o = Value(r, columns[c], i + 1);

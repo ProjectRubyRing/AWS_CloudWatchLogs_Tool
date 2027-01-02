@@ -40,6 +40,22 @@ Show-CwlGui -Config (Get-CwlConfig) -InputPath @(Join-Path $dir 'ログ.csv') -O
         It '条件だけを変えた場合は、読み込み直さずに再検索する' { $load = $u.Session.Load; Add-UiExclude -Name '' -Value 'SocketTimeout'; Start-UiAnalysis; Wait-UiIdle; Assert-True ([object]::ReferenceEquals($load, $u.Session.Load)); Assert-True ($u.Session.Filter.Excluded -gt 0) }
         It '正規表現の誤りを知らせ、表示中の結果とデータを失わない' { $rows = $u.Grid.RowCount; Add-UiCondition -Mode '正規表現' -Value '(abc'; Start-UiAnalysis; Wait-UiIdle; Assert-Match '正規表現' $u.Messages[$u.Messages.Count - 1]; Assert-Equal $rows $u.Grid.RowCount; Assert-True ($null -ne $u.Session.Load); $u.SearchGrid.Rows.RemoveAt($u.SearchGrid.Rows.Count - 1) }
         It '除外・不一致・全件などの表示を切り替える' { foreach ($p in @('除外したログ', $u.Session.Filter.Excluded), @('検索に一致しないログ', $u.Session.Filter.Unmatched), @('全件', $u.Session.Filter.Valid), @('ERROR 系', $u.Session.Analysis.Error)) { $u.ViewBox.SelectedItem = $p[0]; Assert-Equal ([int]$p[1]) $u.Grid.RowCount $p[0] } }
+        It '検索一致だけを集計した場合の「集計対象」と「ERROR 系」は集計値と一致する' {
+            $u.TargetBox.SelectedIndex = 1
+            $u.ExpressionBox.Text = 'level=INFO'
+            try {
+                Start-UiAnalysis; Wait-UiIdle
+                Assert-Equal $null $u.LastError
+                Assert-True ($u.Session.Analysis.Total -lt $u.Session.Filter.Population)
+                $u.ViewBox.SelectedItem = '集計対象'
+                Assert-Equal $u.Session.Analysis.Total $u.Grid.RowCount
+                $u.ViewBox.SelectedItem = 'ERROR 系'
+                Assert-Equal $u.Session.Analysis.Error $u.Grid.RowCount
+            } finally {
+                $u.TargetBox.SelectedIndex = 0; $u.ExpressionBox.Text = ''
+                Start-UiAnalysis; Wait-UiIdle
+            }
+        }
         It '見出しのクリックで並べ替える (昇順・降順)' { $u.ViewBox.SelectedItem = '全件'; $c = $u.Grid.Columns['message'].Index; Start-UiSort $c; Wait-UiIdle; $a = @(0..50 | ForEach-Object { $u.Grid.RecordAt($_).Message }); for ($i = 1; $i -lt $a.Count; $i++) { Assert-True ([string]::Compare($a[$i - 1], $a[$i], [StringComparison]::Ordinal) -le 0 -or [string]::Compare($a[$i - 1], $a[$i], $true) -le 0) "$i 行目" }; Assert-Equal 'Ascending' "$($u.Grid.Columns[$c].HeaderCell.SortGlyphDirection)"; Start-UiSort $c; Wait-UiIdle; Assert-Equal 'Descending' "$($u.Grid.Columns[$c].HeaderCell.SortGlyphDirection)" }
         It '列の表示・非表示を切り替える' { $m = @($u.ColumnMenu.Items | Where-Object { $_.Tag -eq 'task' })[0]; $m.Checked = $true; Assert-True $u.Grid.Columns['task'].Visible; $m.Checked = $false; Assert-True (-not $u.Grid.Columns['task'].Visible) }
         It '同じ Trace ID のログと、前後の時刻のログを表示する' {
